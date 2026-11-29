@@ -98,6 +98,10 @@ pub(super) mod c {
     pub const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
     #[cfg(feature = "udp")]
     pub const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+    #[cfg(feature = "udp")]
+    pub const IP_DONTFRAGMENT: i32 = 14;
+    #[cfg(feature = "udp")]
+    pub const IPV6_DONTFRAG: i32 = 14;
     pub const IPPROTO_IP: i32 = 0;
     pub const IPPROTO_TCP: i32 = 6;
     pub const IPPROTO_IPV6: i32 = 41;
@@ -1401,10 +1405,31 @@ fn secs(d: Duration) -> i32 {
     i32::try_from(d.as_secs().max(1)).unwrap_or(i32::MAX)
 }
 
+/// Sets the don't-fragment bit on every datagram sent (`IP_DONTFRAGMENT`,
+/// `IPV6_DONTFRAG`); an IPv6 socket that also carries IPv4 (`dual`) gets both.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_dont_fragment(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
+    if v6 {
+        set_int(sock, c::IPPROTO_IPV6, c::IPV6_DONTFRAG, 1)?;
+        if dual {
+            set_int(sock, c::IPPROTO_IP, c::IP_DONTFRAGMENT, 1)?;
+        }
+        Ok(())
+    } else {
+        set_int(sock, c::IPPROTO_IP, c::IP_DONTFRAGMENT, 1)
+    }
+}
+
 /// Sets `SO_SNDBUF` and returns the effective value.
 pub(crate) fn set_send_buffer(sock: Sock<'_>, bytes: u32) -> io::Result<u32> {
     set_int(sock, c::SOL_SOCKET, c::SO_SNDBUF, clamp_int(bytes))?;
     send_buffer(sock)
+}
+
+/// Whether a buffer size was refused as over the system's limit.
+#[cfg(feature = "udp")]
+pub(crate) fn buffer_size_refused(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(errno::WSAENOBUFS)
 }
 
 /// The effective `SO_SNDBUF`.
@@ -1803,9 +1828,32 @@ mod layout {
         assert_eq!(c::IPPROTO_UDP as i64, ws::IPPROTO_UDP as i64);
         assert_eq!(c::SIO_UDP_CONNRESET as i64, ws::SIO_UDP_CONNRESET as i64);
         assert_eq!(c::SIO_UDP_NETRESET as i64, ws::SIO_UDP_NETRESET as i64);
+        assert_eq!(c::IP_DONTFRAGMENT as i64, ws::IP_DONTFRAGMENT as i64);
+        assert_eq!(c::IPV6_DONTFRAG as i64, ws::IPV6_DONTFRAG as i64);
         assert_eq!(errno::WSAEMSGSIZE as i64, ws::WSAEMSGSIZE as i64);
         assert_eq!(errno::WSAENETRESET as i64, ws::WSAENETRESET as i64);
         assert!(size_of::<AddrBuf>() >= size_of::<ws::SOCKADDR_STORAGE>());
+    }
+
+    #[cfg(feature = "udp")]
+    #[test]
+    fn test_udp_dont_fragment_sets_the_option() {
+        let a = udp_bind("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        udp_dont_fragment(a.as_socket(), false, false).unwrap();
+        assert_eq!(
+            get_int(a.as_socket(), c::IPPROTO_IP, c::IP_DONTFRAGMENT).unwrap(),
+            1
+        );
+        let b = udp_bind("[::]:0".parse().unwrap(), false).unwrap();
+        udp_dont_fragment(b.as_socket(), true, true).unwrap();
+        assert_eq!(
+            get_int(b.as_socket(), c::IPPROTO_IPV6, c::IPV6_DONTFRAG).unwrap(),
+            1
+        );
+        assert_eq!(
+            get_int(b.as_socket(), c::IPPROTO_IP, c::IP_DONTFRAGMENT).unwrap(),
+            1
+        );
     }
 
     #[cfg(feature = "udp")]
