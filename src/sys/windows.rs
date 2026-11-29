@@ -102,6 +102,20 @@ pub(super) mod c {
     pub const IP_DONTFRAGMENT: i32 = 14;
     #[cfg(feature = "udp")]
     pub const IPV6_DONTFRAG: i32 = 14;
+    /// Asks for each datagram's ECN field; also the type of the record received
+    /// and sent (`IP_ECN`, `IPV6_ECN`).
+    #[cfg(feature = "udp")]
+    pub const IP_RECVECN: i32 = 50;
+    #[cfg(feature = "udp")]
+    pub const IPV6_RECVECN: i32 = 50;
+    #[cfg(feature = "udp")]
+    pub const IP_ECN: i32 = 50;
+    #[cfg(feature = "udp")]
+    pub const IPV6_ECN: i32 = 50;
+    #[cfg(feature = "udp")]
+    pub const MSG_TRUNC: u32 = 0x100;
+    #[cfg(feature = "udp")]
+    pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
     pub const IPPROTO_IP: i32 = 0;
     pub const IPPROTO_TCP: i32 = 6;
     pub const IPPROTO_IPV6: i32 = 41;
@@ -259,6 +273,15 @@ unsafe extern "system" {
         flags: i32,
         from: *mut c_void,
         from_len: *mut i32,
+    ) -> i32;
+    #[cfg(feature = "udp")]
+    fn WSASendMsg(
+        s: Socket,
+        msg: *const WsaMsg,
+        flags: u32,
+        sent: *mut u32,
+        overlapped: *mut c_void,
+        completion: *mut c_void,
     ) -> i32;
     #[cfg(any(feature = "udp", feature = "local"))]
     fn WSAIoctl(
@@ -1420,6 +1443,267 @@ pub(crate) fn udp_dont_fragment(sock: Sock<'_>, v6: bool, dual: bool) -> io::Res
     }
 }
 
+/// `WSABUF`.
+#[cfg(feature = "udp")]
+#[repr(C)]
+struct WsaBuf {
+    len: u32,
+    buf: *mut u8,
+}
+
+/// `WSAMSG`.
+#[cfg(feature = "udp")]
+#[repr(C)]
+struct WsaMsg {
+    name: *mut c_void,
+    namelen: i32,
+    buffers: *mut WsaBuf,
+    count: u32,
+    control: WsaBuf,
+    flags: u32,
+}
+
+/// `WSARecvMsg`, an extension function: looked up through `WSAIoctl`.
+#[cfg(feature = "udp")]
+type RecvMsg = unsafe extern "system" fn(
+    s: Socket,
+    msg: *mut WsaMsg,
+    received: *mut u32,
+    overlapped: *mut c_void,
+    completion: *mut c_void,
+) -> i32;
+
+/// `WSAID_WSARECVMSG`, by its fields.
+#[cfg(feature = "udp")]
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(feature = "udp")]
+const WSAID_WSARECVMSG: Guid = Guid {
+    data1: 0xf689_d7c8,
+    data2: 0x6f1f,
+    data3: 0x436b,
+    data4: [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
+};
+
+/// The system's `WSARecvMsg`, looked up on the first socket that needs it. Every
+/// UDP socket here comes from the system's own provider (`WSASocketW` with no
+/// protocol info), so one lookup serves them all.
+#[cfg(feature = "udp")]
+fn recv_msg(sock: Sock<'_>) -> io::Result<RecvMsg> {
+    static FOUND: std::sync::OnceLock<RecvMsg> = std::sync::OnceLock::new();
+    if let Some(f) = FOUND.get() {
+        return Ok(*f);
+    }
+    let guid = WSAID_WSARECVMSG;
+    let mut f: Option<RecvMsg> = None;
+    let mut returned = 0u32;
+    // SAFETY: the code takes a GUID in and writes one function pointer, and `f`
+    // (an `Option` of a function pointer, the size of a pointer, with `None` as null)
+    // has room for it; both live for the call; `sock` is open.
+    cvt(unsafe {
+        WSAIoctl(
+            raw(sock),
+            c::SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&raw const guid).cast(),
+            size_of::<Guid>() as u32,
+            (&raw mut f).cast(),
+            size_of::<Option<RecvMsg>>() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })?;
+    let f = f.ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
+    Ok(*FOUND.get_or_init(|| f))
+}
+
+/// Asks for each datagram's ECN field (`IP_RECVECN`, `IPV6_RECVECN`); an IPv6
+/// socket that also carries IPv4 (`dual`) asks for both.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_ecn(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
+    if v6 {
+        set_int(sock, c::IPPROTO_IPV6, c::IPV6_RECVECN, 1)?;
+        if dual {
+            set_int(sock, c::IPPROTO_IP, c::IP_RECVECN, 1)?;
+        }
+        Ok(())
+    } else {
+        set_int(sock, c::IPPROTO_IP, c::IP_RECVECN, 1)
+    }
+}
+
+/// Room for the control messages of one datagram, aligned for `WSACMSGHDR`.
+#[cfg(feature = "udp")]
+#[repr(C, align(8))]
+struct Control([u8; 64]);
+
+/// `WSACMSGHDR` is 16 bytes (`SIZE_T` length, `INT` level, `INT` type); its data
+/// starts at 16, and the next record at the length rounded up to 8.
+#[cfg(feature = "udp")]
+const CMSG_HDR: usize = 16;
+
+/// One datagram with its ECN field, through `WSARecvMsg`. The destination is not
+/// reported on Windows.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_recv_meta(sock: Sock<'_>, buf: &mut [u8]) -> io::Result<super::Meta> {
+    #[cfg(any(test, net_io_shim))]
+    let buf = match super::shim::io(super::shim::Op::Recv, buf.len())? {
+        Some(n) => &mut buf[..n],
+        None => buf,
+    };
+    let recv = recv_msg(sock)?;
+    let mut addr = AddrBuf([0; 128]);
+    let mut control = Control([0; 64]);
+    let mut data = WsaBuf {
+        len: u32::try_from(buf.len()).unwrap_or(u32::MAX),
+        buf: buf.as_mut_ptr(),
+    };
+    let mut msg = WsaMsg {
+        name: addr.0.as_mut_ptr().cast::<c_void>(),
+        namelen: 128,
+        buffers: &raw mut data,
+        count: 1,
+        control: WsaBuf {
+            len: 64,
+            buf: control.0.as_mut_ptr(),
+        },
+        flags: 0,
+    };
+    let mut got = 0u32;
+    // SAFETY: `msg` points at `addr` (128 bytes), one buffer over `buf` (writable for
+    // its stated length), and `control` (64 bytes); all live for the call, which is
+    // not overlapped; `sock` is open and `recv` is the provider's `WSARecvMsg`.
+    let ret = unsafe {
+        recv(
+            raw(sock),
+            &raw mut msg,
+            &raw mut got,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    let truncated = if ret == c::SOCKET_ERROR {
+        let e = last_error();
+        if e.raw_os_error() != Some(errno::WSAEMSGSIZE) {
+            return Err(e);
+        }
+        got = data.len;
+        true
+    } else {
+        msg.flags & c::MSG_TRUNC != 0
+    };
+    let from = decode_addr(&addr.0, msg.namelen)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let used = (msg.control.len as usize).min(control.0.len());
+    Ok(super::Meta {
+        len: got as usize,
+        from,
+        truncated,
+        destination: None,
+        ecn: ecn_in(&control.0[..used]),
+    })
+}
+
+/// The ECN record among a datagram's control messages (an `INT`), or 0.
+#[cfg(feature = "udp")]
+fn ecn_in(control: &[u8]) -> u8 {
+    let mut at = 0;
+    while at + CMSG_HDR <= control.len() {
+        let field = |o: usize, n: usize| control.get(at + o..at + o + n);
+        let (Some(len), Some(level), Some(ty)) = (field(0, 8), field(8, 4), field(12, 4)) else {
+            break;
+        };
+        let len =
+            usize::try_from(u64::from_ne_bytes(len.try_into().unwrap_or([0; 8]))).unwrap_or(0);
+        let level = i32::from_ne_bytes(level.try_into().unwrap_or([0; 4]));
+        let ty = i32::from_ne_bytes(ty.try_into().unwrap_or([0; 4]));
+        if len < CMSG_HDR {
+            break;
+        }
+        let ours = (level == c::IPPROTO_IP && ty == c::IP_ECN)
+            || (level == c::IPPROTO_IPV6 && ty == c::IPV6_ECN);
+        if ours {
+            if let Some(v) = control.get(at + CMSG_HDR..at + CMSG_HDR + 4) {
+                let v = i32::from_ne_bytes(v.try_into().unwrap_or([0; 4]));
+                return v.to_le_bytes()[0] & 3;
+            }
+        }
+        at += (len + 7) & !7;
+    }
+    0
+}
+
+/// Sends one datagram to `to` with `ecn` in its ECN field, through `WSASendMsg`:
+/// `IP_ECN` for an IPv4 datagram, an IPv4-mapped destination included, and
+/// `IPV6_ECN` for an IPv6 one. Without `named`, the message names no address: a
+/// send on a connected socket to its peer, `to`, which then gives only the family.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_send_ecn(
+    sock: Sock<'_>,
+    buf: &[u8],
+    to: SocketAddr,
+    named: bool,
+    ecn: u8,
+) -> io::Result<usize> {
+    let mut addr = [0u8; 28];
+    let addr_len = encode_addr(to, &mut addr);
+    let v4 = match to {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(a) => a.ip().to_ipv4_mapped().is_some(),
+    };
+    let (level, ty) = if v4 {
+        (c::IPPROTO_IP, c::IP_ECN)
+    } else {
+        (c::IPPROTO_IPV6, c::IPV6_ECN)
+    };
+    let mut control = Control([0; 64]);
+    control.0[..8].copy_from_slice(&((CMSG_HDR + 4) as u64).to_ne_bytes());
+    control.0[8..12].copy_from_slice(&level.to_ne_bytes());
+    control.0[12..16].copy_from_slice(&ty.to_ne_bytes());
+    control.0[16..20].copy_from_slice(&i32::from(ecn & 3).to_ne_bytes());
+    let mut data = WsaBuf {
+        len: u32::try_from(buf.len()).unwrap_or(u32::MAX),
+        buf: buf.as_ptr().cast_mut(),
+    };
+    let msg = WsaMsg {
+        name: if named {
+            addr.as_mut_ptr().cast::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        },
+        namelen: if named { addr_len } else { 0 },
+        buffers: &raw mut data,
+        count: 1,
+        control: WsaBuf {
+            // `WSA_CMSG_SPACE(sizeof(INT))`.
+            len: 24,
+            buf: control.0.as_mut_ptr(),
+        },
+        flags: 0,
+    };
+    let mut sent = 0u32;
+    // SAFETY: `msg` points at `addr` (its encoded length) or at no name, one buffer
+    // over `buf` (the call only reads it), and `control` (one 24-byte record); all live for the call,
+    // which is not overlapped; `sock` is open.
+    cvt(unsafe {
+        WSASendMsg(
+            raw(sock),
+            &raw const msg,
+            0,
+            &raw mut sent,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })?;
+    Ok(sent as usize)
+}
+
 /// Sets `SO_SNDBUF` and returns the effective value.
 pub(crate) fn set_send_buffer(sock: Sock<'_>, bytes: u32) -> io::Result<u32> {
     set_int(sock, c::SOL_SOCKET, c::SO_SNDBUF, clamp_int(bytes))?;
@@ -1830,6 +2114,57 @@ mod layout {
         assert_eq!(c::SIO_UDP_NETRESET as i64, ws::SIO_UDP_NETRESET as i64);
         assert_eq!(c::IP_DONTFRAGMENT as i64, ws::IP_DONTFRAGMENT as i64);
         assert_eq!(c::IPV6_DONTFRAG as i64, ws::IPV6_DONTFRAG as i64);
+        assert_eq!(c::IP_RECVECN as i64, ws::IP_RECVECN as i64);
+        assert_eq!(c::IPV6_RECVECN as i64, ws::IPV6_RECVECN as i64);
+        assert_eq!(c::IP_ECN as i64, ws::IP_ECN as i64);
+        assert_eq!(c::IPV6_ECN as i64, ws::IPV6_ECN as i64);
+        assert_eq!(c::MSG_TRUNC as i64, ws::MSG_TRUNC as i64);
+        assert_eq!(
+            c::SIO_GET_EXTENSION_FUNCTION_POINTER as i64,
+            ws::SIO_GET_EXTENSION_FUNCTION_POINTER as i64
+        );
+        let guid = ws::WSAID_WSARECVMSG;
+        assert_eq!(
+            (
+                WSAID_WSARECVMSG.data1,
+                WSAID_WSARECVMSG.data2,
+                WSAID_WSARECVMSG.data3,
+                WSAID_WSARECVMSG.data4
+            ),
+            (guid.data1, guid.data2, guid.data3, guid.data4)
+        );
+        assert_eq!(size_of::<Guid>(), size_of::<windows_sys::core::GUID>());
+        assert_eq!(size_of::<WsaBuf>(), size_of::<ws::WSABUF>());
+        assert_eq!(
+            std::mem::offset_of!(WsaBuf, buf),
+            std::mem::offset_of!(ws::WSABUF, buf)
+        );
+        assert_eq!(size_of::<WsaMsg>(), size_of::<ws::WSAMSG>());
+        for (ours, theirs) in [
+            (
+                std::mem::offset_of!(WsaMsg, namelen),
+                std::mem::offset_of!(ws::WSAMSG, namelen),
+            ),
+            (
+                std::mem::offset_of!(WsaMsg, buffers),
+                std::mem::offset_of!(ws::WSAMSG, lpBuffers),
+            ),
+            (
+                std::mem::offset_of!(WsaMsg, count),
+                std::mem::offset_of!(ws::WSAMSG, dwBufferCount),
+            ),
+            (
+                std::mem::offset_of!(WsaMsg, control),
+                std::mem::offset_of!(ws::WSAMSG, Control),
+            ),
+            (
+                std::mem::offset_of!(WsaMsg, flags),
+                std::mem::offset_of!(ws::WSAMSG, dwFlags),
+            ),
+        ] {
+            assert_eq!(ours, theirs);
+        }
+        assert_eq!(CMSG_HDR, size_of::<ws::CMSGHDR>());
         assert_eq!(errno::WSAEMSGSIZE as i64, ws::WSAEMSGSIZE as i64);
         assert_eq!(errno::WSAENETRESET as i64, ws::WSAENETRESET as i64);
         assert!(size_of::<AddrBuf>() >= size_of::<ws::SOCKADDR_STORAGE>());
@@ -1909,6 +2244,8 @@ mod layout {
         );
         #[cfg(feature = "udp")]
         same_abi!(recvfrom, ws::recvfrom, _, _, _, _, _, _);
+        #[cfg(feature = "udp")]
+        same_abi!(WSASendMsg, ws::WSASendMsg, _, _, _, _, _, _);
         #[cfg(any(feature = "udp", feature = "local"))]
         same_abi!(WSAIoctl, ws::WSAIoctl, _, _, _, _, _, _, _, _, _);
         #[cfg(feature = "local")]

@@ -176,6 +176,14 @@ mod c {
     #[cfg(feature = "udp")]
     pub const IPV6_PKTINFO_TYPE: c_int = 50;
     #[cfg(feature = "udp")]
+    pub const IP_TOS: c_int = 1;
+    #[cfg(feature = "udp")]
+    pub const IP_RECVTOS: c_int = 13;
+    #[cfg(feature = "udp")]
+    pub const IPV6_TCLASS: c_int = 67;
+    #[cfg(feature = "udp")]
+    pub const IPV6_RECVTCLASS: c_int = 66;
+    #[cfg(feature = "udp")]
     pub const IP_MTU_DISCOVER: c_int = 10;
     #[cfg(feature = "udp")]
     pub const IPV6_MTU_DISCOVER: c_int = 23;
@@ -288,6 +296,20 @@ mod c {
     pub const IPV6_RECVPKTINFO: c_int = 36;
     #[cfg(feature = "udp")]
     pub const IPV6_PKTINFO_TYPE: c_int = 46;
+    #[cfg(feature = "udp")]
+    pub const IP_TOS: c_int = 3;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const IP_RECVTOS: c_int = 27;
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const IP_RECVTOS: c_int = 68;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const IPV6_TCLASS: c_int = 36;
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const IPV6_TCLASS: c_int = 61;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const IPV6_RECVTCLASS: c_int = 35;
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const IPV6_RECVTCLASS: c_int = 57;
     #[cfg(all(feature = "udp", target_os = "macos"))]
     pub const IP_DONTFRAG: c_int = 28;
     #[cfg(all(feature = "udp", target_os = "freebsd"))]
@@ -835,28 +857,24 @@ struct MmsgHdr {
 #[cfg(all(feature = "udp", target_os = "linux"))]
 pub(crate) const BATCH_MAX: usize = 64;
 
-/// One datagram of a received batch.
-#[cfg(all(feature = "udp", target_os = "linux"))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Incoming {
-    pub len: usize,
-    pub from: SocketAddr,
-    pub truncated: bool,
-}
-
 /// Fills `bufs` from one `recvmmsg`: it waits for the first datagram, then takes what
 /// is ready. Returns how many arrived; `out` holds them in order. A datagram the
-/// kernel gave no address for is skipped by the caller through `None`.
+/// kernel gave no address for is skipped by the caller through `None`. With
+/// `control`, each message also reads its control messages (packet info, ECN).
 #[cfg(all(feature = "udp", target_os = "linux"))]
 pub(crate) fn udp_recv_many(
     sock: Sock<'_>,
     bufs: &mut [&mut [u8]],
-    out: &mut [Option<Incoming>],
+    out: &mut [Option<super::Meta>],
+    control: bool,
 ) -> io::Result<usize> {
     #[repr(C, align(8))]
     struct Addrs([[u8; 128]; BATCH_MAX]);
+    #[repr(C, align(8))]
+    struct Controls([[u8; 128]; BATCH_MAX]);
     let count = bufs.len().min(out.len()).min(BATCH_MAX);
     let mut addrs = Addrs([[0; 128]; BATCH_MAX]);
+    let mut controls = Controls([[0; 128]; BATCH_MAX]);
     let mut iovs: [io::IoSliceMut<'_>; BATCH_MAX] =
         std::array::from_fn(|_| io::IoSliceMut::new(&mut []));
     for (iov, buf) in iovs.iter_mut().zip(bufs.iter_mut()).take(count) {
@@ -869,9 +887,14 @@ pub(crate) fn udp_recv_many(
         msgs[i].hdr.msg_namelen = 128;
         msgs[i].hdr.msg_iov = (&raw const iovs[i]).cast();
         msgs[i].hdr.msg_iovlen = 1;
+        if control {
+            msgs[i].hdr.msg_control = controls.0[i].as_mut_ptr().cast();
+            msgs[i].hdr.msg_controllen = 128;
+        }
     }
-    // SAFETY: the first `count` messages point at live `iovs`, `addrs`, and at buffers
-    // writable for their lengths; `IoSliceMut` is ABI-compatible with `struct iovec`.
+    // SAFETY: the first `count` messages point at live `iovs`, `addrs`, `controls`,
+    // and at buffers writable for their lengths; `IoSliceMut` is ABI-compatible with
+    // `struct iovec`.
     let n = cvt(unsafe {
         recvmmsg(
             sock.as_raw_fd(),
@@ -884,24 +907,34 @@ pub(crate) fn udp_recv_many(
     let n = n.unsigned_abs() as usize;
     for i in 0..n {
         let len = msgs[i].len as usize;
-        out[i] = decode_addr(&addrs.0[i], msgs[i].hdr.msg_namelen).map(|from| Incoming {
+        let used = msgs[i].hdr.msg_controllen.min(128);
+        let (destination, ecn) = if control {
+            parse_control(&controls.0[i][..used])
+        } else {
+            (None, 0)
+        };
+        out[i] = decode_addr(&addrs.0[i], msgs[i].hdr.msg_namelen).map(|from| super::Meta {
             len,
             from,
             truncated: msgs[i].hdr.msg_flags & c::MSG_TRUNC != 0,
+            destination,
+            ecn,
         });
     }
     Ok(n)
 }
 
 /// Sends the first of `datagrams` (at most [`BATCH_MAX`]) in one `sendmmsg`; returns how
-/// many went.
+/// many went. With `ecn`, each carries it in its ECN field.
 #[cfg(all(feature = "udp", target_os = "linux"))]
 pub(crate) fn udp_send_many(
     sock: Sock<'_>,
     datagrams: &[(&[u8], SocketAddr)],
+    ecn: Option<u8>,
 ) -> io::Result<usize> {
     let count = datagrams.len().min(BATCH_MAX);
     let mut addrs = [[0u8; 28]; BATCH_MAX];
+    let mut controls = [EcnControl([0; 32]); BATCH_MAX];
     let mut iovs = [IoSlice::new(&[]); BATCH_MAX];
     // SAFETY: an all-zero `mmsghdr` is valid: null pointers and zero lengths.
     let mut msgs: [MmsgHdr; BATCH_MAX] = unsafe { std::mem::zeroed() };
@@ -913,6 +946,10 @@ pub(crate) fn udp_send_many(
         msgs[i].hdr.msg_namelen = len;
         msgs[i].hdr.msg_iov = (&raw const iovs[i]).cast();
         msgs[i].hdr.msg_iovlen = 1;
+        if let Some(ecn) = ecn {
+            msgs[i].hdr.msg_controllen = put_ecn(&mut controls[i].0, to, ecn);
+            msgs[i].hdr.msg_control = controls[i].0.as_mut_ptr().cast();
+        }
     }
     // SAFETY: as in `udp_recv_many`; the kernel only reads what these messages point at.
     let n = cvt(unsafe {
@@ -966,15 +1003,32 @@ pub(crate) fn udp_dont_fragment(sock: Sock<'_>, v6: bool, dual: bool) -> io::Res
     }
 }
 
-/// One datagram with the address it was sent to: as [`udp_recv_from`], through
-/// `recvmsg` and its ancillary data.
+/// Asks for each datagram's ECN field (`IP_RECVTOS`, `IPV6_RECVTCLASS`). An IPv6
+/// socket that also carries IPv4 (`dual`) asks for the IPv4 record too where the
+/// system takes the option on an IPv6 socket.
 #[cfg(feature = "udp")]
-pub(crate) fn udp_recv_with_destination(
-    sock: Sock<'_>,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, bool, Option<std::net::IpAddr>)> {
-    #[repr(C, align(8))]
-    struct Control([u8; 128]);
+pub(crate) fn udp_ecn(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
+    if v6 {
+        set_int(sock, c::IPPROTO_IPV6, c::IPV6_RECVTCLASS, 1)?;
+        if dual {
+            // Best effort, as for the don't-fragment bit.
+            let _ = set_int(sock, c::IPPROTO_IP, c::IP_RECVTOS, 1);
+        }
+        Ok(())
+    } else {
+        set_int(sock, c::IPPROTO_IP, c::IP_RECVTOS, 1)
+    }
+}
+
+/// Room for a packet-info record and an ECN record of either family.
+#[cfg(feature = "udp")]
+#[repr(C, align(8))]
+struct Control([u8; 128]);
+
+/// One datagram with what its control messages say: the address it was sent to
+/// and its ECN field. As [`udp_recv_from`], through `recvmsg`.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_recv_meta(sock: Sock<'_>, buf: &mut [u8]) -> io::Result<super::Meta> {
     let mut addr = AddrBuf([0; 128]);
     let mut control = Control([0; 128]);
     let mut iov = [io::IoSliceMut::new(buf)];
@@ -1001,58 +1055,168 @@ pub(crate) fn udp_recv_with_destination(
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     #[allow(clippy::unnecessary_cast)] // u32 off Linux
     let used = (msg.msg_controllen as usize).min(control.0.len());
-    let destination = destination_in(&control.0[..used]);
-    Ok((
-        n.unsigned_abs(),
+    let (destination, ecn) = parse_control(&control.0[..used]);
+    Ok(super::Meta {
+        len: n.unsigned_abs(),
         from,
-        msg.msg_flags & c::MSG_TRUNC != 0,
+        truncated: msg.msg_flags & c::MSG_TRUNC != 0,
         destination,
-    ))
+        ecn,
+    })
 }
 
-/// Walks the control messages for a packet-info record. Lengths are the kernel's, and
-/// checked against the bytes it reported.
+/// Walks the control messages for a packet-info record and an ECN record
+/// (`IP_TOS` on Linux and `IP_RECVTOS` on the BSDs, one byte; `IPV6_TCLASS`, an
+/// int). Lengths are the kernel's, and checked against the bytes it reported.
 #[cfg(feature = "udp")]
-fn destination_in(control: &[u8]) -> Option<std::net::IpAddr> {
+fn parse_control(control: &[u8]) -> (Option<std::net::IpAddr>, u8) {
+    let (mut destination, mut ecn) = (None, 0);
     let mut at = 0;
     while at + size_of::<CmsgHdr>() <= control.len() {
         let word =
             |o: usize| -> Option<[u8; 4]> { control.get(at + o..at + o + 4)?.try_into().ok() };
         // On Linux `cmsg_len` is a `size_t`, whose low half comes first on these targets.
-        let len = u32::from_ne_bytes(word(0)?) as usize;
-        let level = i32::from_ne_bytes(word(CMSG_LEVEL_AT)?);
-        let ty = i32::from_ne_bytes(word(CMSG_LEVEL_AT + 4)?);
+        let (Some(len), Some(level), Some(ty)) =
+            (word(0), word(CMSG_LEVEL_AT), word(CMSG_LEVEL_AT + 4))
+        else {
+            break;
+        };
+        let len = u32::from_ne_bytes(len) as usize;
+        let (level, ty) = (i32::from_ne_bytes(level), i32::from_ne_bytes(ty));
         if len < size_of::<CmsgHdr>() {
-            return None;
+            break;
         }
-        let data = control.get(at + cmsg_align_any(size_of::<CmsgHdr>())..at + len)?;
+        let Some(data) = control.get(at + cmsg_align(size_of::<CmsgHdr>())..at + len) else {
+            break;
+        };
         if level == c::IPPROTO_IP && ty == c::IP_PKTINFO_TYPE {
-            let octets: [u8; 4] = data
-                .get(c::PKTINFO_ADDR_AT..c::PKTINFO_ADDR_AT + 4)?
-                .try_into()
-                .ok()?;
-            return Some(std::net::IpAddr::from(octets));
+            let octets = data.get(c::PKTINFO_ADDR_AT..c::PKTINFO_ADDR_AT + 4);
+            if let Some(o) = octets.and_then(|o| <[u8; 4]>::try_from(o).ok()) {
+                destination = Some(std::net::IpAddr::from(o));
+            }
+        } else if level == c::IPPROTO_IPV6 && ty == c::IPV6_PKTINFO_TYPE {
+            if let Some(o) = data.get(..16).and_then(|o| <[u8; 16]>::try_from(o).ok()) {
+                destination = Some(std::net::IpAddr::from(o));
+            }
+        } else if (level == c::IPPROTO_IP && (ty == c::IP_TOS || ty == c::IP_RECVTOS))
+            || (level == c::IPPROTO_IPV6 && ty == c::IPV6_TCLASS)
+        {
+            ecn = traffic_class(data) & 3;
         }
-        if level == c::IPPROTO_IPV6 && ty == c::IPV6_PKTINFO_TYPE {
-            let octets: [u8; 16] = data.get(..16)?.try_into().ok()?;
-            return Some(std::net::IpAddr::from(octets));
-        }
-        at += cmsg_align_any(len);
+        at += cmsg_align(len);
     }
-    None
+    (destination, ecn)
+}
+
+/// The TOS or traffic class byte of a record: one byte, or a native-endian int.
+#[cfg(feature = "udp")]
+fn traffic_class(data: &[u8]) -> u8 {
+    match data {
+        [b] => *b,
+        [a, b, c, d, ..] => i32::from_ne_bytes([*a, *b, *c, *d]).to_le_bytes()[0],
+        _ => 0,
+    }
 }
 
 #[cfg(feature = "udp")]
 const CMSG_LEVEL_AT: usize = size_of::<CmsgHdr>() - 8;
 
+/// Writes one control message at the start of `out`; returns its `CMSG_SPACE`.
 #[cfg(feature = "udp")]
-const fn cmsg_align_any(n: usize) -> usize {
-    let to = if cfg!(target_os = "macos") {
-        4
-    } else {
-        size_of::<usize>()
+fn put_cmsg(out: &mut [u8], level: c_int, ty: c_int, data: &[u8]) -> usize {
+    let len = cmsg_len(data.len());
+    #[cfg(target_os = "linux")]
+    out[..size_of::<usize>()].copy_from_slice(&len.to_ne_bytes());
+    #[cfg(not(target_os = "linux"))]
+    out[..4].copy_from_slice(&u32::try_from(len).unwrap_or(0).to_ne_bytes());
+    out[CMSG_LEVEL_AT..CMSG_LEVEL_AT + 4].copy_from_slice(&level.to_ne_bytes());
+    out[CMSG_LEVEL_AT + 4..CMSG_LEVEL_AT + 8].copy_from_slice(&ty.to_ne_bytes());
+    let at = cmsg_align(size_of::<CmsgHdr>());
+    out[at..at + data.len()].copy_from_slice(data);
+    cmsg_space(data.len())
+}
+
+/// Writes the record that sets a datagram's ECN field: `IP_TOS` for an IPv4
+/// datagram, an IPv4-mapped destination included (the system sends those as IPv4,
+/// with the IPv4 header's options), and `IPV6_TCLASS` for an IPv6 one. The rest of
+/// the byte (DSCP) is zero. Returns the bytes written.
+#[cfg(feature = "udp")]
+fn put_ecn(out: &mut [u8], to: SocketAddr, ecn: u8) -> usize {
+    let v4 = match to {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(a) => a.ip().to_ipv4_mapped().is_some(),
     };
-    (n + to - 1) & !(to - 1)
+    let ecn = ecn & 3;
+    if v4 {
+        // FreeBSD takes the TOS record as one byte, Linux and macOS as an int.
+        #[cfg(target_os = "freebsd")]
+        let data = [ecn];
+        #[cfg(not(target_os = "freebsd"))]
+        let data = c_int::from(ecn).to_ne_bytes();
+        put_cmsg(out, c::IPPROTO_IP, c::IP_TOS, &data)
+    } else {
+        put_cmsg(
+            out,
+            c::IPPROTO_IPV6,
+            c::IPV6_TCLASS,
+            &c_int::from(ecn).to_ne_bytes(),
+        )
+    }
+}
+
+/// Room for one ECN record.
+#[cfg(feature = "udp")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct EcnControl([u8; 32]);
+
+/// Sends one datagram to `to` with `ecn` in its ECN field, through `sendmsg`.
+/// Without `named`, the message names no address: a send on a connected socket to
+/// its peer, `to`, which then gives only the family.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_send_ecn(
+    sock: Sock<'_>,
+    buf: &[u8],
+    to: SocketAddr,
+    named: bool,
+    ecn: u8,
+) -> io::Result<usize> {
+    let mut addr = [0u8; 28];
+    let addr_len = encode_addr(to, &mut addr);
+    let mut control = EcnControl([0; 32]);
+    let used = put_ecn(&mut control.0, to, ecn);
+    let iov = [IoSlice::new(buf)];
+    let msg = MsgHdr {
+        msg_name: if named {
+            addr.as_mut_ptr().cast::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        },
+        msg_namelen: if named { addr_len } else { 0 },
+        msg_iov: iov.as_ptr().cast::<IoSlice<'static>>(),
+        msg_iovlen: 1,
+        msg_control: control.0.as_mut_ptr().cast::<c_void>(),
+        #[cfg(target_os = "linux")]
+        msg_controllen: used,
+        #[cfg(not(target_os = "linux"))]
+        msg_controllen: u32::try_from(used).unwrap_or(0),
+        msg_flags: 0,
+    };
+    #[cfg(target_os = "linux")]
+    let flags = c::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    retry_interrupted(|| {
+        // SAFETY: `msg` points at `addr` (its encoded length) or at no name, one iovec
+        // over `buf`, and `control` holding one record of `used` bytes; all live for the call and
+        // the kernel only reads them; `sock` is open.
+        let n = unsafe { sendmsg(sock.as_raw_fd(), &raw const msg, flags) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n.unsigned_abs())
+        }
+    })
 }
 
 /// Creates and binds a UDP socket; `IPV6_V6ONLY` as asked for IPv6 addresses.
@@ -2507,26 +2671,26 @@ struct CmsgHdr {
 }
 
 /// `CMSG_ALIGN`: to 4 bytes on macOS, to `size_t` elsewhere.
-#[cfg(feature = "local")]
+#[cfg(any(feature = "local", feature = "udp"))]
 const CMSG_ALIGN_TO: usize = if cfg!(target_os = "macos") {
     4
 } else {
     size_of::<usize>()
 };
 
-#[cfg(feature = "local")]
+#[cfg(any(feature = "local", feature = "udp"))]
 const fn cmsg_align(n: usize) -> usize {
     (n + CMSG_ALIGN_TO - 1) & !(CMSG_ALIGN_TO - 1)
 }
 
 /// `CMSG_SPACE(n)`.
-#[cfg(feature = "local")]
+#[cfg(any(feature = "local", feature = "udp"))]
 const fn cmsg_space(n: usize) -> usize {
     cmsg_align(size_of::<CmsgHdr>()) + cmsg_align(n)
 }
 
 /// `CMSG_LEN(n)`.
-#[cfg(feature = "local")]
+#[cfg(any(feature = "local", feature = "udp"))]
 const fn cmsg_len(n: usize) -> usize {
     cmsg_align(size_of::<CmsgHdr>()) + n
 }
@@ -3565,9 +3729,59 @@ mod layout {
 
     #[cfg(feature = "udp")]
     #[test]
+    fn test_control_messages_are_written_and_read_back() {
+        // What the kernel writes on receive: an IPv4 TOS record of one byte (the
+        // BSDs label it `IP_RECVTOS`), then an IPv6 one of an int.
+        let mut control = Control([0; 128]);
+        let tos_type = if cfg!(target_os = "linux") {
+            c::IP_TOS
+        } else {
+            c::IP_RECVTOS
+        };
+        let a = put_cmsg(&mut control.0, c::IPPROTO_IP, tos_type, &[0b1010_1101]);
+        assert_eq!(a, cmsg_space(1));
+        assert_eq!(parse_control(&control.0[..a]), (None, 0b01));
+        let b = put_cmsg(
+            &mut control.0[a..],
+            c::IPPROTO_IPV6,
+            c::IPV6_TCLASS,
+            &0x2e_i32.to_ne_bytes(),
+        );
+        // The later record wins; each is read at its own alignment.
+        assert_eq!(parse_control(&control.0[..a + b]), (None, 0b10));
+        // A record that claims more than the buffer holds ends the walk.
+        let mut short = Control([0; 128]);
+        put_cmsg(&mut short.0, c::IPPROTO_IP, tos_type, &[3]);
+        assert_eq!(parse_control(&short.0[..cmsg_len(0)]), (None, 0));
+        // What a send writes: the record the destination's family calls for.
+        let mut out = EcnControl([0; 32]);
+        let v4: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:9".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+        for (to, level, ty) in [
+            (v4, c::IPPROTO_IP, c::IP_TOS),
+            (mapped, c::IPPROTO_IP, c::IP_TOS),
+            (v6, c::IPPROTO_IPV6, c::IPV6_TCLASS),
+        ] {
+            let n = put_ecn(&mut out.0, to, 0b11);
+            let word = |o: usize| i32::from_ne_bytes(out.0[o..o + 4].try_into().unwrap());
+            assert_eq!((word(CMSG_LEVEL_AT), word(CMSG_LEVEL_AT + 4)), (level, ty));
+            // The record's own length (the low half of `cmsg_len` comes first).
+            let len = u32::from_ne_bytes(out.0[..4].try_into().unwrap()) as usize;
+            assert!(len <= n);
+            assert_eq!(traffic_class(&out.0[cmsg_len(0)..len]), 3);
+        }
+    }
+
+    #[cfg(feature = "udp")]
+    #[test]
     fn test_layout_udp_matches_libc() {
         assert_eq!(c::SOCK_DGRAM, libc::SOCK_DGRAM);
         assert_eq!(c::MSG_TRUNC, libc::MSG_TRUNC);
+        assert_eq!(c::IP_TOS, libc::IP_TOS);
+        assert_eq!(c::IP_RECVTOS, libc::IP_RECVTOS);
+        assert_eq!(c::IPV6_TCLASS, libc::IPV6_TCLASS);
+        assert_eq!(c::IPV6_RECVTCLASS, libc::IPV6_RECVTCLASS);
         assert!(size_of::<AddrBuf>() >= size_of::<libc::sockaddr_storage>());
         assert_eq!(c::IPV6_RECVPKTINFO, libc::IPV6_RECVPKTINFO);
         assert_eq!(c::IPV6_PKTINFO_TYPE, libc::IPV6_PKTINFO);
