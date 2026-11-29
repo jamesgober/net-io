@@ -2363,6 +2363,13 @@ pub(crate) fn set_send_buffer(sock: Sock<'_>, bytes: u32) -> io::Result<u32> {
     send_buffer(sock)
 }
 
+/// Whether a buffer size was refused as over the system's limit: FreeBSD and
+/// macOS return `ENOBUFS` above `kern.ipc.maxsockbuf`, where Linux caps it.
+#[cfg(feature = "udp")]
+pub(crate) fn buffer_size_refused(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(errno::ENOBUFS)
+}
+
 /// The effective `SO_SNDBUF`.
 pub(crate) fn send_buffer(sock: Sock<'_>) -> io::Result<u32> {
     Ok(u32::try_from(get_int(sock, c::SOL_SOCKET, c::SO_SNDBUF)?).unwrap_or(0))

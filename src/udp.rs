@@ -212,8 +212,10 @@ impl UdpOptions {
     }
 
     /// `SO_SNDBUF` in bytes; the system's default when not set. The system
-    /// may give less (Linux caps it at `net.core.wmem_max` and reports double
-    /// what it keeps); [`UdpSocket::send_buffer`] reads what it gave.
+    /// may give less: Linux caps it at `net.core.wmem_max` and reports double
+    /// what it keeps, and where the system refuses a size over its limit
+    /// (FreeBSD and macOS, above `kern.ipc.maxsockbuf`) the largest size it
+    /// takes is set instead. [`UdpSocket::send_buffer`] reads what it gave.
     pub fn send_buffer(mut self, bytes: u32) -> UdpOptions {
         self.send_buffer = Some(bytes);
         self
@@ -221,9 +223,9 @@ impl UdpOptions {
 
     /// `SO_RCVBUF` in bytes; the system's default when not set. A server
     /// taking bursts from many peers (QUIC) needs several MiB, or the kernel
-    /// drops datagrams before they are read. The system may give less (Linux
-    /// caps it at `net.core.rmem_max`); [`UdpSocket::receive_buffer`] reads
-    /// what it gave.
+    /// drops datagrams before they are read. The system may give less, as
+    /// with [`UdpOptions::send_buffer`] (Linux caps it at
+    /// `net.core.rmem_max`); [`UdpSocket::receive_buffer`] reads what it gave.
     pub fn receive_buffer(mut self, bytes: u32) -> UdpOptions {
         self.receive_buffer = Some(bytes);
         self
@@ -843,11 +845,14 @@ impl UdpSocket {
                             .map_err(|e| NetError::from_os("setsockopt", e))?;
                     }
                     let setsockopt = |e| NetError::from_os("setsockopt", e);
+                    let refused = sys::buffer_size_refused;
                     if let Some(bytes) = options.send_buffer {
-                        sys::set_send_buffer(inner.sock(), bytes).map_err(setsockopt)?;
+                        let set = |n| sys::set_send_buffer(inner.sock(), n);
+                        set_buffer_up_to(bytes, set, refused).map_err(setsockopt)?;
                     }
                     if let Some(bytes) = options.receive_buffer {
-                        sys::set_receive_buffer(inner.sock(), bytes).map_err(setsockopt)?;
+                        let set = |n| sys::set_receive_buffer(inner.sock(), n);
+                        set_buffer_up_to(bytes, set, refused).map_err(setsockopt)?;
                     }
                     if options.dont_fragment {
                         let dual = a.is_ipv6() && !options.ipv6_only;
@@ -1582,6 +1587,47 @@ pub(crate) fn fuzz_udp(data: &[u8]) {
     }
 }
 
+/// Sets a socket buffer to `bytes`, or, where the system refuses a size over
+/// its limit rather than capping it (FreeBSD and macOS, above
+/// `kern.ipc.maxsockbuf`), to the largest size it takes, found to within a
+/// sixteenth. Cost: at most about thirty `setsockopt` calls, once at bind, and
+/// only on a system that refused the size asked for.
+fn set_buffer_up_to(
+    bytes: u32,
+    mut set: impl FnMut(u32) -> io::Result<u32>,
+    refused: impl Fn(&io::Error) -> bool,
+) -> io::Result<()> {
+    let first = match set(bytes) {
+        Ok(_) => return Ok(()),
+        Err(e) if refused(&e) => e,
+        Err(e) => return Err(e),
+    };
+    // Halve until the system takes a size...
+    let (mut taken, mut over) = (0, bytes);
+    while taken == 0 {
+        let ask = over / 2;
+        if ask < 1024 {
+            return Err(first);
+        }
+        match set(ask) {
+            Ok(_) => taken = ask,
+            Err(e) if refused(&e) => over = ask,
+            Err(e) => return Err(e),
+        }
+    }
+    // ...then close in on the limit. A refused call leaves the size as it was,
+    // so the socket keeps the last size taken.
+    while over - taken > taken / 16 {
+        let mid = taken + (over - taken) / 2;
+        match set(mid) {
+            Ok(_) => taken = mid,
+            Err(e) if refused(&e) => over = mid,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,6 +2018,43 @@ mod tests {
         assert!(big.receive_buffer().unwrap() > small.receive_buffer().unwrap());
         assert!(big.send_buffer().unwrap() > small.send_buffer().unwrap());
         assert!(big.receive_buffer().unwrap() >= 64 * 1024);
+    }
+
+    #[test]
+    fn test_a_refused_buffer_size_sets_the_largest_taken() {
+        let refused = |e: &io::Error| e.kind() == io::ErrorKind::OutOfMemory;
+        let limit = 1_900_000;
+        let mut kept = 0;
+        let mut calls = 0;
+        let set = |n: u32| {
+            calls += 1;
+            if n > limit {
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+            }
+            kept = n;
+            Ok(n)
+        };
+        set_buffer_up_to(8 << 20, set, refused).unwrap();
+        assert!(kept <= limit && kept >= limit - limit / 16, "{kept}");
+        assert!(calls <= 30, "{calls}");
+        // Taken at once, or refused for another reason, or with nothing small
+        // enough taken: one call, or the first error.
+        let mut calls = 0;
+        set_buffer_up_to(
+            4096,
+            |n| {
+                calls += 1;
+                Ok(n)
+            },
+            refused,
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        let other = |_| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let e = set_buffer_up_to(8 << 20, other, refused).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let never = |_| Err(io::Error::from(io::ErrorKind::OutOfMemory));
+        assert!(set_buffer_up_to(8 << 20, never, refused).is_err());
     }
 
     #[test]

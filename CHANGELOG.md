@@ -22,7 +22,10 @@ unchanged.
   (`SO_SNDBUF`, `SO_RCVBUF`), and `UdpSocket::send_buffer` and
   `UdpSocket::receive_buffer` to read what the system gave. A server
   taking bursts from many peers needs several MiB of receive buffer, or
-  the kernel drops datagrams before they are read.
+  the kernel drops datagrams before they are read. Where the system
+  refuses a size over its limit rather than capping it (FreeBSD and
+  macOS, above `kern.ipc.maxsockbuf`), the largest size it takes is set
+  instead, so the bind does not fail over a size.
 - `UdpOptions::dont_fragment`: the don't-fragment bit on every datagram,
   so a datagram too large for the path is dropped rather than split, as
   QUIC requires (RFC 9000 section 14). On Linux it is `IP_PMTUDISC_PROBE`,
