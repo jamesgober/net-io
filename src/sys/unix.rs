@@ -175,6 +175,15 @@ mod c {
     pub const IPV6_RECVPKTINFO: c_int = 49;
     #[cfg(feature = "udp")]
     pub const IPV6_PKTINFO_TYPE: c_int = 50;
+    #[cfg(feature = "udp")]
+    pub const IP_MTU_DISCOVER: c_int = 10;
+    #[cfg(feature = "udp")]
+    pub const IPV6_MTU_DISCOVER: c_int = 23;
+    /// Sets the don't-fragment bit and ignores the kernel's path MTU.
+    #[cfg(feature = "udp")]
+    pub const IP_PMTUDISC_PROBE: c_int = 3;
+    #[cfg(feature = "udp")]
+    pub const IPV6_PMTUDISC_PROBE: c_int = 3;
     pub const SOCK_CLOEXEC: c_int = 0o2_000_000;
     pub const SOL_SOCKET: c_int = 1;
     pub const SO_REUSEADDR: c_int = 2;
@@ -279,6 +288,12 @@ mod c {
     pub const IPV6_RECVPKTINFO: c_int = 36;
     #[cfg(feature = "udp")]
     pub const IPV6_PKTINFO_TYPE: c_int = 46;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const IP_DONTFRAG: c_int = 28;
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const IP_DONTFRAG: c_int = 67;
+    #[cfg(feature = "udp")]
+    pub const IPV6_DONTFRAG: c_int = 62;
     pub const SOL_SOCKET: c_int = 0xffff;
     pub const SO_ACCEPTCONN: c_int = 0x2;
     pub const SO_REUSEADDR: c_int = 0x4;
@@ -918,6 +933,36 @@ pub(crate) fn udp_packet_info(sock: Sock<'_>, v6: bool) -> io::Result<()> {
         set_int(sock, c::IPPROTO_IPV6, c::IPV6_RECVPKTINFO, 1)
     } else {
         set_int(sock, c::IPPROTO_IP, c::IP_RECVPKTINFO, 1)
+    }
+}
+
+/// Sets the don't-fragment bit on every datagram sent. On Linux this is
+/// `IP_PMTUDISC_PROBE`, which sets the bit and ignores the kernel's cached path
+/// MTU, so the caller's own probing decides datagram sizes and a forged ICMP
+/// message cannot shrink them; on macOS and FreeBSD, `IP_DONTFRAG`. An IPv6
+/// socket that also carries IPv4 (`dual`) gets the IPv4 option too where the
+/// system takes it on an IPv6 socket; where it does not, IPv4 datagrams on it
+/// go without the bit.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_dont_fragment(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (v6_option, v6_value, v4_option, v4_value) = (
+        c::IPV6_MTU_DISCOVER,
+        c::IPV6_PMTUDISC_PROBE,
+        c::IP_MTU_DISCOVER,
+        c::IP_PMTUDISC_PROBE,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (v6_option, v6_value, v4_option, v4_value) = (c::IPV6_DONTFRAG, 1, c::IP_DONTFRAG, 1);
+    if v6 {
+        set_int(sock, c::IPPROTO_IPV6, v6_option, v6_value)?;
+        if dual {
+            // Best effort: some systems refuse IPv4 options on IPv6 sockets.
+            let _ = set_int(sock, c::IPPROTO_IP, v4_option, v4_value);
+        }
+        Ok(())
+    } else {
+        set_int(sock, c::IPPROTO_IP, v4_option, v4_value)
     }
 }
 
@@ -3493,12 +3538,44 @@ mod layout {
 
     #[cfg(feature = "udp")]
     #[test]
+    fn test_udp_dont_fragment_sets_the_option() {
+        #[cfg(target_os = "linux")]
+        let (v4, v6, on) = (
+            c::IP_MTU_DISCOVER,
+            c::IPV6_MTU_DISCOVER,
+            c::IP_PMTUDISC_PROBE,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (v4, v6, on) = (c::IP_DONTFRAG, c::IPV6_DONTFRAG, 1);
+        let a = udp_bind("127.0.0.1:0".parse().unwrap(), true).unwrap();
+        udp_dont_fragment(a.sock(), false, false).unwrap();
+        assert_eq!(get_int(a.sock(), c::IPPROTO_IP, v4).unwrap(), on);
+        if let Ok(b) = udp_bind("[::1]:0".parse().unwrap(), true) {
+            udp_dont_fragment(b.sock(), true, false).unwrap();
+            assert_eq!(get_int(b.sock(), c::IPPROTO_IPV6, v6).unwrap(), on);
+        }
+    }
+
+    #[cfg(feature = "udp")]
+    #[test]
     fn test_layout_udp_matches_libc() {
         assert_eq!(c::SOCK_DGRAM, libc::SOCK_DGRAM);
         assert_eq!(c::MSG_TRUNC, libc::MSG_TRUNC);
         assert!(size_of::<AddrBuf>() >= size_of::<libc::sockaddr_storage>());
         assert_eq!(c::IPV6_RECVPKTINFO, libc::IPV6_RECVPKTINFO);
         assert_eq!(c::IPV6_PKTINFO_TYPE, libc::IPV6_PKTINFO);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(c::IP_MTU_DISCOVER, libc::IP_MTU_DISCOVER);
+            assert_eq!(c::IPV6_MTU_DISCOVER, libc::IPV6_MTU_DISCOVER);
+            assert_eq!(c::IP_PMTUDISC_PROBE, libc::IP_PMTUDISC_PROBE);
+            assert_eq!(c::IPV6_PMTUDISC_PROBE, libc::IPV6_PMTUDISC_PROBE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(c::IP_DONTFRAG, libc::IP_DONTFRAG);
+            assert_eq!(c::IPV6_DONTFRAG, libc::IPV6_DONTFRAG);
+        }
         #[cfg(target_os = "linux")]
         {
             assert_eq!(c::MSG_WAITFORONE, libc::MSG_WAITFORONE);

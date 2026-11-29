@@ -82,6 +82,9 @@ pub struct UdpOptions {
     verified_table: u32,
     ipv6_only: bool,
     packet_info: bool,
+    send_buffer: Option<u32>,
+    receive_buffer: Option<u32>,
+    dont_fragment: bool,
 }
 
 impl Default for UdpOptions {
@@ -108,6 +111,9 @@ impl UdpOptions {
             verified_table: 65_536,
             ipv6_only: true,
             packet_info: false,
+            send_buffer: None,
+            receive_buffer: None,
+            dont_fragment: false,
         }
     }
 
@@ -205,6 +211,37 @@ impl UdpOptions {
         self
     }
 
+    /// `SO_SNDBUF` in bytes; the system's default when not set. The system
+    /// may give less (Linux caps it at `net.core.wmem_max` and reports double
+    /// what it keeps); [`UdpSocket::send_buffer`] reads what it gave.
+    pub fn send_buffer(mut self, bytes: u32) -> UdpOptions {
+        self.send_buffer = Some(bytes);
+        self
+    }
+
+    /// `SO_RCVBUF` in bytes; the system's default when not set. A server
+    /// taking bursts from many peers (QUIC) needs several MiB, or the kernel
+    /// drops datagrams before they are read. The system may give less (Linux
+    /// caps it at `net.core.rmem_max`); [`UdpSocket::receive_buffer`] reads
+    /// what it gave.
+    pub fn receive_buffer(mut self, bytes: u32) -> UdpOptions {
+        self.receive_buffer = Some(bytes);
+        self
+    }
+
+    /// Sets the don't-fragment bit on every datagram (off by default), so a
+    /// datagram too large for the path is dropped rather than split; QUIC
+    /// requires it (RFC 9000 section 14) to probe the path MTU itself. On
+    /// Linux the kernel's cached path MTU is ignored (`IP_PMTUDISC_PROBE`),
+    /// so a forged ICMP message cannot shrink what is sent; a send larger
+    /// than the local interface's MTU fails with `Os`. On an IPv6 socket that
+    /// also carries IPv4 (`ipv6_only(false)`), IPv4 datagrams get the bit
+    /// too, except on systems that refuse IPv4 options on IPv6 sockets.
+    pub fn dont_fragment(mut self, on: bool) -> UdpOptions {
+        self.dont_fragment = on;
+        self
+    }
+
     fn validate(&self) -> Result<(), NetError> {
         let invalid = |field, reason| Err(NetError::InvalidConfig { field, reason });
         if self.factor == 0 {
@@ -240,6 +277,12 @@ impl UdpOptions {
         }
         if self.verified_table == 0 {
             return invalid("verified_table", ConfigReason::Zero);
+        }
+        if self.send_buffer == Some(0) {
+            return invalid("send_buffer", ConfigReason::Zero);
+        }
+        if self.receive_buffer == Some(0) {
+            return invalid("receive_buffer", ConfigReason::Zero);
         }
         if self.first == 0 {
             return invalid("new_source_burst", ConfigReason::Zero);
@@ -799,6 +842,18 @@ impl UdpSocket {
                         sys::udp_packet_info(inner.sock(), a.is_ipv6())
                             .map_err(|e| NetError::from_os("setsockopt", e))?;
                     }
+                    let setsockopt = |e| NetError::from_os("setsockopt", e);
+                    if let Some(bytes) = options.send_buffer {
+                        sys::set_send_buffer(inner.sock(), bytes).map_err(setsockopt)?;
+                    }
+                    if let Some(bytes) = options.receive_buffer {
+                        sys::set_receive_buffer(inner.sock(), bytes).map_err(setsockopt)?;
+                    }
+                    if options.dont_fragment {
+                        let dual = a.is_ipv6() && !options.ipv6_only;
+                        sys::udp_dont_fragment(inner.sock(), a.is_ipv6(), dual)
+                            .map_err(setsockopt)?;
+                    }
                     return Ok(UdpSocket {
                         inner,
                         guard: Guard::new(options, Instant::now()),
@@ -1220,6 +1275,26 @@ impl UdpSocket {
 
     pub(crate) fn raw_sock(&self) -> sys::Sock<'_> {
         self.inner.sock()
+    }
+
+    /// The effective `SO_SNDBUF`: what the system gave, which may differ from
+    /// what [`UdpOptions::send_buffer`] asked for.
+    ///
+    /// # Errors
+    ///
+    /// `Os`.
+    pub fn send_buffer(&self) -> Result<u32, NetError> {
+        sys::send_buffer(self.inner.sock()).map_err(|e| NetError::from_os("getsockopt", e))
+    }
+
+    /// The effective `SO_RCVBUF`: what the system gave, which may differ from
+    /// what [`UdpOptions::receive_buffer`] asked for.
+    ///
+    /// # Errors
+    ///
+    /// `Os`.
+    pub fn receive_buffer(&self) -> Result<u32, NetError> {
+        sys::receive_buffer(self.inner.sock()).map_err(|e| NetError::from_os("getsockopt", e))
     }
 
     /// The bound address.
@@ -1864,8 +1939,67 @@ mod tests {
             bytes_per_sec: 1,
             burst: 0
         })));
+        assert!(bad(UdpOptions::new().send_buffer(0)));
+        assert!(bad(UdpOptions::new().receive_buffer(0)));
         assert!(UdpOptions::new().validate().is_ok());
         assert_eq!(UdpOptions::default(), UdpOptions::new());
+    }
+
+    #[test]
+    fn test_buffer_sizes_are_set_and_read_back() {
+        let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (send0, recv0) = (
+            plain.send_buffer().unwrap(),
+            plain.receive_buffer().unwrap(),
+        );
+        assert!(send0 > 0 && recv0 > 0);
+        let small = UdpSocket::bind_with(
+            "127.0.0.1:0",
+            UdpOptions::new()
+                .send_buffer(8 * 1024)
+                .receive_buffer(8 * 1024),
+        )
+        .unwrap();
+        let big = UdpSocket::bind_with(
+            "127.0.0.1:0",
+            UdpOptions::new()
+                .send_buffer(4 << 20)
+                .receive_buffer(4 << 20),
+        )
+        .unwrap();
+        // The system may cap or double what was asked; what it gave follows
+        // what was asked.
+        assert!(big.receive_buffer().unwrap() > small.receive_buffer().unwrap());
+        assert!(big.send_buffer().unwrap() > small.send_buffer().unwrap());
+        assert!(big.receive_buffer().unwrap() >= 64 * 1024);
+    }
+
+    #[test]
+    fn test_dont_fragment_on_each_family() {
+        let echo = |mut s: UdpSocket, to: &str| {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let port = s.local_addr().unwrap().port();
+            let c = std::net::UdpSocket::bind((to, 0)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.send_to(&[7u8; 1200], (to, port)).unwrap();
+            let mut buf = [0u8; 1500];
+            let d = s.recv_from(&mut buf).unwrap();
+            assert_eq!(d.len, 1200);
+            s.send_to(&buf[..1200], d.from).unwrap();
+            assert_eq!(c.recv(&mut buf).unwrap(), 1200);
+        };
+        let df = UdpOptions::new().dont_fragment(true);
+        echo(
+            UdpSocket::bind_with("127.0.0.1:0", df.clone()).unwrap(),
+            "127.0.0.1",
+        );
+        // IPv6, alone and carrying IPv4, where the host has it.
+        if let Ok(s) = UdpSocket::bind_with("[::1]:0", df.clone()) {
+            echo(s, "::1");
+        }
+        if let Ok(s) = UdpSocket::bind_with("[::]:0", df.ipv6_only(false)) {
+            echo(s, "127.0.0.1");
+        }
     }
 
     #[test]

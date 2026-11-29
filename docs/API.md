@@ -2294,6 +2294,8 @@ impl UdpSocket {
     pub fn forget_verified(&mut self, peer: SocketAddr);
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), NetError>;
     pub fn local_addr(&self) -> Result<SocketAddr, NetError>;
+    pub fn send_buffer(&self) -> Result<u32, NetError>;      // 0.8.3: what the system gave
+    pub fn receive_buffer(&self) -> Result<u32, NetError>;   // 0.8.3
     pub fn stats(&self) -> UdpStats;
     pub fn recv_batch(&mut self, bufs: &mut [DatagramBuffer]) -> Result<usize, NetError>;      // P2, 0.6.0
     pub fn send_batch(&mut self, datagrams: &[OutgoingDatagram<'_>]) -> Result<usize, NetError>; // P2, 0.6.0
@@ -2324,6 +2326,9 @@ impl UdpOptions {
     pub fn verified_table(self, entries: u32) -> Self;          // 65,536 by default
     pub fn packet_info(self, on: bool) -> Self;                 // P2, 0.6.0
     pub fn ipv6_only(self, on: bool) -> Self;
+    pub fn send_buffer(self, bytes: u32) -> Self;               // 0.8.3: SO_SNDBUF; the system's default when not set
+    pub fn receive_buffer(self, bytes: u32) -> Self;            // 0.8.3: SO_RCVBUF
+    pub fn dont_fragment(self, on: bool) -> Self;               // 0.8.3: off by default; IP_PMTUDISC_PROBE on Linux
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpBudget { pub datagrams_per_sec: u32, pub bytes_per_sec: u32, pub burst: u32 }
