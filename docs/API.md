@@ -2299,12 +2299,24 @@ impl UdpSocket {
     pub fn stats(&self) -> UdpStats;
     pub fn recv_batch(&mut self, bufs: &mut [DatagramBuffer]) -> Result<usize, NetError>;      // P2, 0.6.0
     pub fn send_batch(&mut self, datagrams: &[OutgoingDatagram<'_>]) -> Result<usize, NetError>; // P2, 0.6.0
+    pub fn recv_from_ecn(&mut self, buf: &mut [u8]) -> Result<(Datagram, Ecn), NetError>;     // 0.8.4: NotEct unless UdpOptions::ecn
+    pub fn recv_batch_ecn(&mut self, bufs: &mut [DatagramBuffer], marks: &mut [Ecn]) -> Result<usize, NetError>; // 0.8.4
+    pub fn send_to_ecn(&mut self, buf: &[u8], to: SocketAddr, ecn: Ecn) -> Result<usize, NetError>; // 0.8.4: Ce refused
+    pub fn send_ecn(&mut self, buf: &[u8], ecn: Ecn) -> Result<usize, NetError>;               // 0.8.4: connected
+    pub fn send_batch_ecn(&mut self, datagrams: &[OutgoingDatagram<'_>], ecn: Ecn) -> Result<usize, NetError>; // 0.8.4
     pub fn join_multicast(&self, group: IpAddr, interface: MulticastInterface) -> Result<(), NetError>; // P2, 0.6.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Datagram { pub len: usize, pub from: SocketAddr, pub truncated: bool, pub destination: Option<IpAddr> }
 // `len` when truncated: the real length on Linux (MSG_TRUNC), the bytes copied elsewhere
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Ecn { #[default] NotEct, Ect1, Ect0, Ce }                // 0.8.4: RFC 3168
+impl Ecn {
+    pub const fn from_bits(bits: u8) -> Ecn;                       // the low two bits
+    pub const fn bits(self) -> u8;
+}
 
 #[non_exhaustive] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpStats { pub received: u64, pub sent: u64, pub dropped: u64, pub refused: u64,
@@ -2329,6 +2341,7 @@ impl UdpOptions {
     pub fn send_buffer(self, bytes: u32) -> Self;               // 0.8.3: SO_SNDBUF; the system's default when not set
     pub fn receive_buffer(self, bytes: u32) -> Self;            // 0.8.3: SO_RCVBUF
     pub fn dont_fragment(self, on: bool) -> Self;               // 0.8.3: off by default; IP_PMTUDISC_PROBE on Linux
+    pub fn ecn(self, on: bool) -> Self;                         // 0.8.4: off by default; read each datagram's ECN field
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpBudget { pub datagrams_per_sec: u32, pub bytes_per_sec: u32, pub burst: u32 }

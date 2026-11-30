@@ -11,6 +11,31 @@
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-11-29
+
+ECN for UDP, both ways, on every platform. Additive: every 0.8 program
+builds unchanged.
+
+### Added
+
+- `Ecn`, the two-bit ECN field (RFC 3168): `NotEct`, `Ect1`, `Ect0`, `Ce`.
+- `UdpOptions::ecn`: read the ECN field of each datagram received
+  (`IP_RECVTOS` and `IPV6_RECVTCLASS`; `IP_RECVECN` and `IPV6_RECVECN` on
+  Windows). Off by default.
+- `UdpSocket::recv_from_ecn` and `UdpSocket::recv_batch_ecn` report the
+  field beside each datagram; `UdpSocket::send_to_ecn`, `UdpSocket::send_ecn`
+  and `UdpSocket::send_batch_ecn` set it on each datagram sent. On Linux a
+  batch stays one `recvmmsg` or `sendmmsg`. Windows receives through
+  `WSARecvMsg` and sends through `WSASendMsg`.
+- The send calls refuse `Ecn::Ce` with `InvalidConfig` on every system:
+  only a congested router sets it, and Windows refuses it itself.
+
+### Fixed
+
+- `UdpSocket::recv_batch` on Linux now reports each datagram's destination
+  when the socket was bound with `UdpOptions::packet_info`, as it already
+  did on the other systems.
+
 ## [0.8.3] - 2026-11-29
 
 Two UDP options a QUIC server needs. Additive: every 0.8 program builds
@@ -761,7 +786,9 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/jamesgober/net-io/compare/v0.8.3...v0.8.4
+[0.8.3]: https://github.com/jamesgober/net-io/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/jamesgober/net-io/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/jamesgober/net-io/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jamesgober/net-io/compare/v0.7.2...v0.8.0

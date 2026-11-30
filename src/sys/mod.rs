@@ -253,6 +253,19 @@ pub(crate) use kill::{KillSlot, SlotLease};
 #[cfg(any(test, net_io_shim))]
 pub(crate) mod shim;
 
+/// One received datagram as the control messages describe it.
+#[cfg(feature = "udp")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Meta {
+    pub len: usize,
+    pub from: std::net::SocketAddr,
+    pub truncated: bool,
+    /// The local address it was sent to, when packet info was asked for.
+    pub destination: Option<std::net::IpAddr>,
+    /// Its ECN field: the low two bits of the TOS or traffic class byte.
+    pub ecn: u8,
+}
+
 /// What a wait is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interest {

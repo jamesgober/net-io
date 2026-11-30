@@ -220,7 +220,7 @@ pub use tls::{
 pub use trusted::TrustedProxies;
 #[cfg(feature = "udp")]
 pub use udp::{
-    Datagram, DatagramBuffer, MulticastInterface, OutgoingDatagram, UdpBudget, UdpContext,
+    Datagram, DatagramBuffer, Ecn, MulticastInterface, OutgoingDatagram, UdpBudget, UdpContext,
     UdpOptions, UdpSession, UdpSessionFactory, UdpSocket, UdpStats,
 };
 

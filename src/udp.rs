@@ -85,6 +85,7 @@ pub struct UdpOptions {
     send_buffer: Option<u32>,
     receive_buffer: Option<u32>,
     dont_fragment: bool,
+    ecn: bool,
 }
 
 impl Default for UdpOptions {
@@ -114,6 +115,7 @@ impl UdpOptions {
             send_buffer: None,
             receive_buffer: None,
             dont_fragment: false,
+            ecn: false,
         }
     }
 
@@ -244,6 +246,19 @@ impl UdpOptions {
         self
     }
 
+    /// Reads the ECN field of each datagram received (off by default), which
+    /// [`UdpSocket::recv_from_ecn`] and [`UdpSocket::recv_batch_ecn`] report;
+    /// marking the datagrams sent needs no option ([`UdpSocket::send_to_ecn`]).
+    /// `IP_RECVTOS` and `IPV6_RECVTCLASS`, or `IP_RECVECN` and `IPV6_RECVECN` on
+    /// Windows; the bind fails with `Os` where the system refuses them. On an IPv6
+    /// socket that also carries IPv4, IPv4 datagrams are read too, except on systems
+    /// that refuse IPv4 options on IPv6 sockets. Cost: each receive goes through
+    /// `recvmsg` (`WSARecvMsg` on Windows) with a control buffer it then walks.
+    pub fn ecn(mut self, on: bool) -> UdpOptions {
+        self.ecn = on;
+        self
+    }
+
     fn validate(&self) -> Result<(), NetError> {
         let invalid = |field, reason| Err(NetError::InvalidConfig { field, reason });
         if self.factor == 0 {
@@ -301,7 +316,8 @@ impl UdpOptions {
     }
 }
 
-/// One received datagram.
+/// One received datagram. Its ECN field comes beside it, from
+/// [`UdpSocket::recv_from_ecn`] and [`UdpSocket::recv_batch_ecn`].
 ///
 /// ```
 /// let d = net_io::Datagram { len: 3, from: "127.0.0.1:9".parse().unwrap(), truncated: false, destination: None };
@@ -318,6 +334,69 @@ pub struct Datagram {
     pub truncated: bool,
     /// The local address it was sent to (packet info, `0.6.0`; always `None` before).
     pub destination: Option<IpAddr>,
+}
+
+/// The ECN field of a datagram (RFC 3168): two bits of the IP header that a
+/// sender sets to say it reacts to congestion marks, and that a congested router
+/// sets to [`Ecn::Ce`] in place of dropping the datagram. QUIC sends
+/// [`Ecn::Ect0`], counts the marks it receives, and reports the counts in its
+/// acknowledgements (RFC 9000 section 13.4).
+///
+/// ```
+/// use net_io::Ecn;
+/// assert_eq!(Ecn::from_bits(0b10), Ecn::Ect0);
+/// assert_eq!(Ecn::Ce.bits(), 0b11);
+/// assert_eq!(Ecn::default(), Ecn::NotEct);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Ecn {
+    /// Not ECN-capable (`00`).
+    #[default]
+    NotEct,
+    /// ECN-capable, codepoint 1 (`01`).
+    Ect1,
+    /// ECN-capable, codepoint 0 (`10`).
+    Ect0,
+    /// Congestion experienced (`11`).
+    Ce,
+}
+
+impl Ecn {
+    /// The field from the low two bits of a TOS or traffic class byte.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Ecn {
+        match bits & 3 {
+            1 => Ecn::Ect1,
+            2 => Ecn::Ect0,
+            3 => Ecn::Ce,
+            _ => Ecn::NotEct,
+        }
+    }
+
+    /// The field's two bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        match self {
+            Ecn::NotEct => 0,
+            Ecn::Ect1 => 1,
+            Ecn::Ect0 => 2,
+            Ecn::Ce => 3,
+        }
+    }
+
+    /// The bits to send: [`Ecn::Ce`] is refused, on every system (Windows refuses
+    /// it itself), since only a congested router sets it.
+    fn to_send(self) -> Result<u8, NetError> {
+        if self == Ecn::Ce {
+            return Err(NetError::InvalidConfig {
+                field: "ecn",
+                reason: ConfigReason::TooLarge {
+                    max: u64::from(Ecn::Ect0.bits()),
+                },
+            });
+        }
+        Ok(self.bits())
+    }
 }
 
 /// Counters of one socket since it was bound.
@@ -739,8 +818,8 @@ pub struct UdpSocket {
     nonblocking: AtomicBool,
     peer: Option<SocketAddr>,
     v6: bool,
-    #[cfg_attr(windows, allow(dead_code))]
     packet_info: bool,
+    ecn: bool,
     stats: UdpStats,
 }
 
@@ -836,6 +915,7 @@ impl UdpSocket {
             });
         }
         let packet_info = options.packet_info;
+        let ecn = options.ecn;
         for a in addrs {
             match sys::udp_bind(a, options.ipv6_only) {
                 Ok(inner) => {
@@ -854,10 +934,13 @@ impl UdpSocket {
                         let set = |n| sys::set_receive_buffer(inner.sock(), n);
                         set_buffer_up_to(bytes, set, refused).map_err(setsockopt)?;
                     }
+                    let dual = a.is_ipv6() && !options.ipv6_only;
                     if options.dont_fragment {
-                        let dual = a.is_ipv6() && !options.ipv6_only;
                         sys::udp_dont_fragment(inner.sock(), a.is_ipv6(), dual)
                             .map_err(setsockopt)?;
+                    }
+                    if ecn {
+                        sys::udp_ecn(inner.sock(), a.is_ipv6(), dual).map_err(setsockopt)?;
                     }
                     return Ok(UdpSocket {
                         inner,
@@ -867,6 +950,7 @@ impl UdpSocket {
                         peer: None,
                         v6: a.is_ipv6(),
                         packet_info,
+                        ecn,
                         stats: UdpStats::default(),
                     });
                 }
@@ -886,6 +970,17 @@ impl UdpSocket {
     ///
     /// `TimedOut { kind: Read }` (only with a read timeout), `Os`.
     pub fn recv_from(&mut self, buf: &mut [u8]) -> Result<Datagram, NetError> {
+        self.recv_from_ecn(buf).map(|(d, _)| d)
+    }
+
+    /// As [`UdpSocket::recv_from`], with the datagram's ECN field. It is
+    /// [`Ecn::NotEct`] for every datagram unless the socket was bound with
+    /// [`UdpOptions::ecn`].
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::recv_from`].
+    pub fn recv_from_ecn(&mut self, buf: &mut [u8]) -> Result<(Datagram, Ecn), NetError> {
         let bounded = self.nonblocking.load(Ordering::Relaxed);
         self.recv_bounded(buf, bounded)
     }
@@ -894,7 +989,7 @@ impl UdpSocket {
     /// returns `TimedOut` after [`DROP_TURN`] datagrams dropped or reports skipped,
     /// as if nothing were ready, so a flood over budget cannot hold the caller's
     /// loop away from its other checks.
-    fn recv_bounded(&mut self, buf: &mut [u8], bounded: bool) -> Result<Datagram, NetError> {
+    fn recv_bounded(&mut self, buf: &mut [u8], bounded: bool) -> Result<(Datagram, Ecn), NetError> {
         let timed_out = || {
             Err(NetError::TimedOut {
                 kind: TimeoutKind::Read,
@@ -906,7 +1001,13 @@ impl UdpSocket {
             .and_then(|t| Instant::now().checked_add(t));
         let mut skipped = 0u32;
         loop {
-            let (len, from, truncated, destination) = match self.recv_one(buf) {
+            let sys::Meta {
+                len,
+                from,
+                truncated,
+                destination,
+                ecn,
+            } = match self.recv_one(buf) {
                 Ok(got) => got,
                 Err(e) => match e.kind() {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return timed_out(),
@@ -931,25 +1032,28 @@ impl UdpSocket {
                 }
                 continue;
             }
-            return Ok(Datagram {
+            let datagram = Datagram {
                 len,
                 from,
                 truncated,
                 destination,
-            });
+            };
+            return Ok((datagram, Ecn::from_bits(ecn)));
         }
     }
 
-    fn recv_one(
-        &mut self,
-        buf: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr, bool, Option<IpAddr>)> {
-        #[cfg(unix)]
-        if self.packet_info {
-            return sys::udp_recv_with_destination(self.inner.sock(), buf);
+    fn recv_one(&mut self, buf: &mut [u8]) -> io::Result<sys::Meta> {
+        if self.packet_info || self.ecn {
+            return sys::udp_recv_meta(self.inner.sock(), buf);
         }
         let (len, from, truncated) = sys::udp_recv_from(self.inner.sock(), buf)?;
-        Ok((len, from, truncated, None))
+        Ok(sys::Meta {
+            len,
+            from,
+            truncated,
+            destination: None,
+            ecn: 0,
+        })
     }
 
     /// Charges a datagram to its source and counts it.
@@ -976,24 +1080,48 @@ impl UdpSocket {
     /// (64 at most). Each datagram passes the budgets as in [`UdpSocket::recv_from`]:
     /// one that does not leaves its slot's `datagram` at `None`, so walk every slot.
     /// One system call on Linux (`recvmmsg`), a loop elsewhere. Returns how many
-    /// slots hold a datagram. Packet info is not reported here.
+    /// slots hold a datagram.
     ///
     /// # Errors
     ///
     /// As [`UdpSocket::recv_from`].
     pub fn recv_batch(&mut self, slots: &mut [DatagramBuffer<'_>]) -> Result<usize, NetError> {
+        let mut marks = [Ecn::NotEct; 64];
+        self.recv_batch_ecn(slots, &mut marks)
+    }
+
+    /// As [`UdpSocket::recv_batch`], with each datagram's ECN field: `marks[i]` is
+    /// the field of `slots[i]`'s datagram, and [`Ecn::NotEct`] for a slot not
+    /// filled, or for every slot unless the socket was bound with
+    /// [`UdpOptions::ecn`]. Fills at most `marks.len()` slots.
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::recv_from`].
+    pub fn recv_batch_ecn(
+        &mut self,
+        slots: &mut [DatagramBuffer<'_>],
+        marks: &mut [Ecn],
+    ) -> Result<usize, NetError> {
         for slot in slots.iter_mut() {
             slot.datagram = None;
         }
-        if slots.is_empty() {
+        marks.fill(Ecn::NotEct);
+        let n = slots.len().min(marks.len());
+        if n == 0 {
             return Ok(0);
         }
-        self.recv_many(slots)
+        self.recv_many(&mut slots[..n], &mut marks[..n])
     }
 
     #[cfg(target_os = "linux")]
-    fn recv_many(&mut self, slots: &mut [DatagramBuffer<'_>]) -> Result<usize, NetError> {
+    fn recv_many(
+        &mut self,
+        slots: &mut [DatagramBuffer<'_>],
+        marks: &mut [Ecn],
+    ) -> Result<usize, NetError> {
         let count = slots.len().min(sys::BATCH_MAX);
+        let control = self.packet_info || self.ecn;
         let mut got = [None; sys::BATCH_MAX];
         let n = loop {
             let received = {
@@ -1001,7 +1129,7 @@ impl UdpSocket {
                 for (b, slot) in bufs.iter_mut().zip(slots.iter_mut()).take(count) {
                     *b = &mut *slot.buf;
                 }
-                sys::udp_recv_many(self.inner.sock(), &mut bufs[..count], &mut got)
+                sys::udp_recv_many(self.inner.sock(), &mut bufs[..count], &mut got, control)
             };
             match received {
                 Ok(n) => break n,
@@ -1018,7 +1146,8 @@ impl UdpSocket {
             }
         };
         let mut filled = 0;
-        for (slot, r) in slots.iter_mut().zip(got.iter()).take(n) {
+        let each = slots.iter_mut().zip(got.iter()).zip(marks.iter_mut());
+        for ((slot, r), mark) in each.take(n) {
             let Some(r) = r else { continue };
             let from = crate::addr::normalize_socket(r.from);
             if self.admit(from, r.len, r.truncated) {
@@ -1026,8 +1155,9 @@ impl UdpSocket {
                     len: r.len,
                     from,
                     truncated: r.truncated,
-                    destination: None,
+                    destination: r.destination,
                 });
+                *mark = Ecn::from_bits(r.ecn);
                 filled += 1;
             }
         }
@@ -1035,12 +1165,19 @@ impl UdpSocket {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn recv_many(&mut self, slots: &mut [DatagramBuffer<'_>]) -> Result<usize, NetError> {
-        let (first, rest) = match slots.split_first_mut() {
-            Some(parts) => parts,
-            None => return Ok(0),
+    fn recv_many(
+        &mut self,
+        slots: &mut [DatagramBuffer<'_>],
+        marks: &mut [Ecn],
+    ) -> Result<usize, NetError> {
+        let (Some((first, rest)), Some((first_mark, rest_marks))) =
+            (slots.split_first_mut(), marks.split_first_mut())
+        else {
+            return Ok(0);
         };
-        first.datagram = Some(self.recv_from(first.buf)?);
+        let (datagram, mark) = self.recv_from_ecn(first.buf)?;
+        first.datagram = Some(datagram);
+        *first_mark = mark;
         let mut filled = 1;
         // The rest is what is ready now: the socket stops waiting for them, and
         // goes back to the mode it was in.
@@ -1050,10 +1187,11 @@ impl UdpSocket {
                 .set_nonblocking(true)
                 .map_err(|e| NetError::from_os("ioctl", e))?;
         }
-        for slot in rest.iter_mut().take(63) {
+        for (slot, slot_mark) in rest.iter_mut().zip(rest_marks.iter_mut()).take(63) {
             match self.recv_bounded(slot.buf, true) {
-                Ok(d) => {
+                Ok((d, mark)) => {
                     slot.datagram = Some(d);
+                    *slot_mark = mark;
                     filled += 1;
                 }
                 Err(_) => break,
@@ -1075,9 +1213,32 @@ impl UdpSocket {
     ///
     /// `Limit { which: Amplification }` when the first is refused, `Os`.
     pub fn send_batch(&mut self, datagrams: &[OutgoingDatagram<'_>]) -> Result<usize, NetError> {
+        self.send_batch_marked(datagrams, None)
+    }
+
+    /// As [`UdpSocket::send_batch`], with `ecn` in the ECN field of each datagram
+    /// (as [`UdpSocket::send_to_ecn`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::send_batch`]; `InvalidConfig` for [`Ecn::Ce`].
+    pub fn send_batch_ecn(
+        &mut self,
+        datagrams: &[OutgoingDatagram<'_>],
+        ecn: Ecn,
+    ) -> Result<usize, NetError> {
+        ecn.to_send()?;
+        self.send_batch_marked(datagrams, Some(ecn))
+    }
+
+    fn send_batch_marked(
+        &mut self,
+        datagrams: &[OutgoingDatagram<'_>],
+        ecn: Option<Ecn>,
+    ) -> Result<usize, NetError> {
         let mut sent = 0;
         while sent < datagrams.len() {
-            match self.send_some(&datagrams[sent..]) {
+            match self.send_some(&datagrams[sent..], ecn) {
                 Ok(0) => break,
                 Ok(n) => sent += n,
                 Err(e) if sent == 0 => return Err(e),
@@ -1108,25 +1269,37 @@ impl UdpSocket {
     }
 
     #[cfg(target_os = "linux")]
-    fn send_some(&mut self, datagrams: &[OutgoingDatagram<'_>]) -> Result<usize, NetError> {
+    fn send_some(
+        &mut self,
+        datagrams: &[OutgoingDatagram<'_>],
+        ecn: Option<Ecn>,
+    ) -> Result<usize, NetError> {
         let allowed = self.charge(datagrams)?;
         let mut wire = [(&[][..], SocketAddr::from(([0, 0, 0, 0], 0))); sys::BATCH_MAX];
         for (w, d) in wire.iter_mut().zip(datagrams.iter().take(allowed)) {
             *w = (d.bytes, self.wire(d.to));
         }
-        let n = sys::udp_send_many(self.inner.sock(), &wire[..allowed])
+        let n = sys::udp_send_many(self.inner.sock(), &wire[..allowed], ecn.map(Ecn::bits))
             .map_err(|e| NetError::from_os("sendmmsg", e))?;
         self.stats.sent += n as u64;
         Ok(n)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn send_some(&mut self, datagrams: &[OutgoingDatagram<'_>]) -> Result<usize, NetError> {
+    fn send_some(
+        &mut self,
+        datagrams: &[OutgoingDatagram<'_>],
+        ecn: Option<Ecn>,
+    ) -> Result<usize, NetError> {
         let allowed = self.charge(datagrams)?;
         let mut n = 0;
         for d in &datagrams[..allowed] {
             let wire = self.wire(d.to);
-            if let Err(e) = self.inner.send_to(d.bytes, wire) {
+            let sent = match ecn {
+                Some(ecn) => sys::udp_send_ecn(self.inner.sock(), d.bytes, wire, true, ecn.bits()),
+                None => self.inner.send_to(d.bytes, wire),
+            };
+            if let Err(e) = sent {
                 if n == 0 {
                     return Err(NetError::from_os("sendto", e));
                 }
@@ -1195,6 +1368,54 @@ impl UdpSocket {
             .inner
             .send_to(buf, wire)
             .map_err(|e| NetError::from_os("sendto", e))?;
+        self.stats.sent += 1;
+        Ok(n)
+    }
+
+    /// As [`UdpSocket::send_to`], with `ecn` in the datagram's ECN field; the rest
+    /// of the TOS or traffic class byte is zero. QUIC sends [`Ecn::Ect0`] on a path
+    /// until ECN validation fails there, then [`Ecn::NotEct`] (RFC 9000 section
+    /// 13.4.2). [`Ecn::Ce`] is refused: only a congested router sets it. Cost: one
+    /// control message built and read per datagram, through `sendmsg`
+    /// (`WSASendMsg` on Windows).
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::send_to`]; `InvalidConfig` for [`Ecn::Ce`] (nothing was
+    /// sent or charged).
+    pub fn send_to_ecn(&mut self, buf: &[u8], to: SocketAddr, ecn: Ecn) -> Result<usize, NetError> {
+        let bits = ecn.to_send()?;
+        if !self.guard.charge(to, buf.len(), Instant::now()) {
+            self.stats.refused += 1;
+            return Err(NetError::Limit {
+                which: LimitKind::Amplification,
+            });
+        }
+        let wire = self.wire(to);
+        let n = sys::udp_send_ecn(self.inner.sock(), buf, wire, true, bits)
+            .map_err(|e| NetError::from_os("sendmsg", e))?;
+        self.stats.sent += 1;
+        Ok(n)
+    }
+
+    /// As [`UdpSocket::send`], with `ecn` in the datagram's ECN field (as
+    /// [`UdpSocket::send_to_ecn`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::send`]; `InvalidConfig` for [`Ecn::Ce`].
+    pub fn send_ecn(&mut self, buf: &[u8], ecn: Ecn) -> Result<usize, NetError> {
+        let bits = ecn.to_send()?;
+        let peer = self.peer.ok_or(NetError::Closed)?;
+        if !self.guard.charge(peer, buf.len(), Instant::now()) {
+            self.stats.refused += 1;
+            return Err(NetError::Limit {
+                which: LimitKind::Amplification,
+            });
+        }
+        let wire = self.wire(peer);
+        let n = sys::udp_send_ecn(self.inner.sock(), buf, wire, false, bits)
+            .map_err(|e| NetError::from_os("sendmsg", e))?;
         self.stats.sent += 1;
         Ok(n)
     }
@@ -2055,6 +2276,107 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         let never = |_| Err(io::Error::from(io::ErrorKind::OutOfMemory));
         assert!(set_buffer_up_to(8 << 20, never, refused).is_err());
+    }
+
+    #[test]
+    fn test_ecn_bits_round_trip() {
+        for e in [Ecn::NotEct, Ecn::Ect1, Ecn::Ect0, Ecn::Ce] {
+            assert_eq!(Ecn::from_bits(e.bits()), e);
+            assert_eq!(Ecn::from_bits(e.bits() | 0b1111_1100), e);
+        }
+    }
+
+    /// Marks sent with each call arrive as sent: IPv4, IPv6, and IPv4 through a
+    /// socket that carries both, one at a time, in batches, and connected.
+    #[test]
+    fn test_ecn_marks_are_sent_and_read_back() {
+        let marks = [Ecn::Ect0, Ecn::Ect1, Ecn::NotEct];
+        let ecn = UdpOptions::new().ecn(true);
+        let check = |tx: &mut UdpSocket, rx: &mut UdpSocket, to: SocketAddr| {
+            let mut buf = [0u8; 64];
+            for m in marks {
+                tx.send_to_ecn(b"mark", to, m).unwrap();
+                let (d, got) = rx.recv_from_ecn(&mut buf).unwrap();
+                assert_eq!((d.len, got), (4, m), "to {to}");
+            }
+            let out: Vec<OutgoingDatagram<'_>> = (0..3)
+                .map(|_| OutgoingDatagram {
+                    bytes: b"batch",
+                    to,
+                })
+                .collect();
+            assert_eq!(tx.send_batch_ecn(&out, Ecn::Ect0).unwrap(), 3);
+            let mut bufs = [[0u8; 64]; 3];
+            let mut slots: Vec<DatagramBuffer<'_>> =
+                bufs.iter_mut().map(|b| DatagramBuffer::new(b)).collect();
+            let mut got = [Ecn::Ce; 3];
+            let mut filled = 0;
+            while filled < 3 {
+                let n = rx
+                    .recv_batch_ecn(&mut slots[filled..], &mut got[filled..])
+                    .unwrap();
+                filled += n;
+            }
+            assert_eq!(got, [Ecn::Ect0; 3], "to {to}");
+            // Without the option a socket reads no marks.
+            let mut plain =
+                UdpSocket::bind_with(SocketAddr::new(to.ip(), 0), UdpOptions::new()).unwrap();
+            plain
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let plain_at = plain.local_addr().unwrap();
+            tx.mark_verified(plain_at);
+            tx.send_to_ecn(b"x", plain_at, Ecn::Ect0).unwrap();
+            assert_eq!(plain.recv_from_ecn(&mut buf).unwrap().1, Ecn::NotEct);
+        };
+        let bind = |at: &str, options: UdpOptions| {
+            let mut s = UdpSocket::bind_with(at, options).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s
+        };
+        // IPv4.
+        let mut tx = bind("127.0.0.1:0", UdpOptions::new());
+        let mut rx = bind("127.0.0.1:0", ecn.clone());
+        let to = rx.local_addr().unwrap();
+        tx.mark_verified(to);
+        check(&mut tx, &mut rx, to);
+        // Connected, IPv4.
+        tx.connect(to).unwrap();
+        let mut buf = [0u8; 16];
+        tx.send_ecn(b"c", Ecn::Ect1).unwrap();
+        assert_eq!(rx.recv_from_ecn(&mut buf).unwrap().1, Ecn::Ect1);
+        // CE is a router's mark: refused before anything is charged or sent.
+        let sent = tx.stats().sent;
+        let refused = |r: Result<usize, NetError>| {
+            matches!(r, Err(NetError::InvalidConfig { field: "ecn", .. }))
+        };
+        assert!(refused(tx.send_ecn(b"c", Ecn::Ce)));
+        assert!(refused(tx.send_to_ecn(b"c", to, Ecn::Ce)));
+        let out = [OutgoingDatagram { bytes: b"c", to }];
+        assert!(refused(tx.send_batch_ecn(&out, Ecn::Ce)));
+        assert_eq!(tx.stats().sent, sent);
+        // IPv6, where the host has it.
+        if let Ok(mut rx) = UdpSocket::bind_with("[::1]:0", ecn.clone()) {
+            rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tx = bind("[::1]:0", UdpOptions::new());
+            let to = rx.local_addr().unwrap();
+            tx.mark_verified(to);
+            check(&mut tx, &mut rx, to);
+        }
+        // IPv4 through sockets that carry both: received by one, sent by the other
+        // (to an IPv4-mapped address on the wire).
+        if let Ok(mut rx) = UdpSocket::bind_with("[::]:0", ecn.clone().ipv6_only(false)) {
+            rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tx = bind("127.0.0.1:0", UdpOptions::new());
+            let to = SocketAddr::from(([127, 0, 0, 1], rx.local_addr().unwrap().port()));
+            tx.mark_verified(to);
+            check(&mut tx, &mut rx, to);
+            let mut tx = bind("[::]:0", UdpOptions::new().ipv6_only(false));
+            let mut rx = bind("127.0.0.1:0", ecn.clone());
+            let to = rx.local_addr().unwrap();
+            tx.mark_verified(to);
+            check(&mut tx, &mut rx, to);
+        }
     }
 
     #[test]
