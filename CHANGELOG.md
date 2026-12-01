@@ -11,6 +11,29 @@
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-01
+
+Packet info on Windows, and replies from a chosen local address. Additive:
+every 0.8 program builds unchanged.
+
+### Added
+
+- `UdpSocket::send_to_from` and `UdpSocket::send_to_segments_from`: send
+  from a chosen local address, so a socket bound to a wildcard answers from
+  the address it was asked on (`IP_PKTINFO`, `IP_SENDSRCADDR` on FreeBSD,
+  `IPV6_PKTINFO`). A source of the other family, or an unspecified one, is
+  refused with `InvalidConfig` before anything is sent.
+- `UdpOptions::packet_info` on Windows (`IP_PKTINFO` and `IPV6_PKTINFO`
+  through `WSARecvMsg`). `bind_with` no longer refuses it there.
+- On a dual-stack socket, packet info asks for IPv4 datagrams' destination
+  too.
+
+### Changed
+
+- The destination that packet info reports is normalized, as the source
+  already was: an IPv4 datagram on a dual-stack socket reports its IPv4
+  address, not the IPv4-mapped form.
+
 ## [0.8.5] - 2026-12-01
 
 Segmentation and receive offload for UDP. Additive: every 0.8 program
@@ -816,7 +839,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.6...HEAD
+[0.8.6]: https://github.com/jamesgober/net-io/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/jamesgober/net-io/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/jamesgober/net-io/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/jamesgober/net-io/compare/v0.8.2...v0.8.3

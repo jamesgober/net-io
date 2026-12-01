@@ -2309,6 +2309,8 @@ impl UdpSocket {
     pub fn send_to_segments(&mut self, buf: &[u8], to: SocketAddr, segment: usize) -> Result<usize, NetError>; // 0.8.5: datagrams sent
     pub fn send_to_segments_ecn(&mut self, buf: &[u8], to: SocketAddr, segment: usize, ecn: Ecn) -> Result<usize, NetError>; // 0.8.5
     pub fn recv_segments(&mut self, buf: &mut [u8]) -> Result<Segments, NetError>;             // 0.8.5: the only receive with UdpOptions::gro
+    pub fn send_to_from(&mut self, buf: &[u8], to: SocketAddr, source: IpAddr, ecn: Ecn) -> Result<usize, NetError>; // 0.8.6: from a chosen local address
+    pub fn send_to_segments_from(&mut self, buf: &[u8], to: SocketAddr, segment: usize, source: IpAddr, ecn: Ecn) -> Result<usize, NetError>; // 0.8.6
     pub fn join_multicast(&self, group: IpAddr, interface: MulticastInterface) -> Result<(), NetError>; // P2, 0.6.0
 }
 
@@ -2349,7 +2351,7 @@ impl UdpOptions {
     pub fn source_table(self, entries: u32) -> Self;            // 65,536 by default
     pub fn verification_lifetime(self, lifetime: Duration) -> Self; // 60 s by default, at least 1 s, at most 1 day
     pub fn verified_table(self, entries: u32) -> Self;          // 65,536 by default
-    pub fn packet_info(self, on: bool) -> Self;                 // P2, 0.6.0
+    pub fn packet_info(self, on: bool) -> Self;                 // P2, 0.6.0; Windows and normalized in 0.8.6
     pub fn ipv6_only(self, on: bool) -> Self;
     pub fn send_buffer(self, bytes: u32) -> Self;               // 0.8.3: SO_SNDBUF; the system's default when not set
     pub fn receive_buffer(self, bytes: u32) -> Self;            // 0.8.3: SO_RCVBUF
@@ -2399,7 +2401,7 @@ UDP source addresses are trivially spoofed, so the socket protects others and it
 | `forget_verified` | the protocol is done with the peer: its verification ends now | | one hash lookup | P1 | 2 | `0.7.0` |
 | source table | two tables from `0.8.0`, budgets per source prefix and send allowances per exact address, each bounded by `source_table` (default 65,536 entries; about 200 bytes per source in all [est.], 12.5 MiB full; about 130 bytes and 8.5 MiB before), with CLOCK eviction (one insertion looks at most 64 entries). Only an admitted datagram marks its entry recently used; one dropped over a budget does not. While the table is full, every datagram from a source already in it moves the hand two entries, so the sources' own traffic ages the table and a spoofer cannot hold every slot by touching each once per revolution. Verified peers live in their own table and never pin a slot here. When nothing can be evicted, unknown sources share one overflow budget the size of a source budget and get no send allowance | | O(1); a full table adds two flag writes per datagram [est. under 5 ns] | P1 | 2 | `0.4.0` |
 | `recv_batch`, `send_batch` | `recvmmsg` / `sendmmsg` on Linux, a loop elsewhere that leaves the socket in the mode it found it in (`0.8.0`, D-222) | | 1 system call per batch on Linux | P2 | 3 | `0.6.0` |
-| packet info (`destination`) | `IP_PKTINFO`, `IPV6_RECVPKTINFO` (`IP_RECVDSTADDR` on FreeBSD); not reported by `recv_batch` | `Unsupported` on Windows | ancillary data parse | P2 | 3 | `0.6.0` |
+| packet info (`destination`) | `IP_PKTINFO`, `IPV6_RECVPKTINFO` (`IP_RECVDSTADDR` on FreeBSD); every receive call, normalized | `IP_PKTINFO`, `IPV6_PKTINFO` through `WSARecvMsg` | ancillary data parse | P2 | 3 | `0.6.0`; Windows `0.8.6` |
 | `join_multicast` | IPv4 and IPv6 groups | `Os` | | P2 | 2 | `0.6.0` |
 | `UdpSession`, `UdpContext`, `ListenerSpec::udp`, `ServerBuilder::udp_sessions` | a thread per listener owns the socket, so the guard needs no lock (D-127): the same budgets, the door, stop, and drain. On a builder with no TCP work the server is UDP only, and a TCP listener fails `build` | as `send_to` | per datagram: one dispatch | P2 | 3 | `0.6.0` |
 | GSO, GRO | `UDP_SEGMENT`, `UDP_GRO` (Linux) | `Unsupported` | | P3 | 3 | after `1.0.0` |
