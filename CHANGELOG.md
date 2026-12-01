@@ -11,6 +11,36 @@
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-01
+
+Segmentation and receive offload for UDP. Additive: every 0.8 program
+builds unchanged.
+
+### Added
+
+- `UdpSocket::send_to_segments` and `UdpSocket::send_to_segments_ecn`: send
+  one buffer as datagrams of a given size, the last possibly shorter, and
+  return how many went. One system call with segmentation offload
+  (`UDP_SEGMENT` on Linux 4.18, `UDP_SEND_MSG_SIZE` on Windows); elsewhere,
+  or where the device refuses it, the datagrams go one by one (one
+  `sendmmsg` on Linux). Each datagram passes the amplification guard. At most
+  `UdpSocket::SEGMENTS_MAX` (64) datagrams and
+  `UdpSocket::SEGMENT_BYTES_MAX` (65,507) bytes a call.
+- `UdpOptions::gro`: take runs of datagrams the system coalesced on receive
+  (`UDP_GRO` on Linux 5.0, `UDP_RECV_MAX_COALESCED_SIZE` on Windows). Off by
+  default.
+- `UdpSocket::recv_segments` and `Segments`: receive one run, several
+  datagrams of one source with receive offload, else one, each charged to
+  the budgets on its own. `Segments::datagrams` walks them. A run cut by a
+  short buffer keeps its whole datagrams and reports `truncated`.
+- A server's UDP listener takes `UdpOptions::gro`; its session still gets
+  each datagram on its own.
+
+### Changed
+
+- On a socket bound with `UdpOptions::gro`, the other receive calls fail
+  with `InvalidConfig`: a run in their buffer would read as one datagram.
+
 ## [0.8.4] - 2026-11-29
 
 ECN for UDP, both ways, on every platform. Additive: every 0.8 program
@@ -786,7 +816,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/jamesgober/net-io/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/jamesgober/net-io/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/jamesgober/net-io/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/jamesgober/net-io/compare/v0.8.1...v0.8.2

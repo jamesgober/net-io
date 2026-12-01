@@ -2304,6 +2304,11 @@ impl UdpSocket {
     pub fn send_to_ecn(&mut self, buf: &[u8], to: SocketAddr, ecn: Ecn) -> Result<usize, NetError>; // 0.8.4: Ce refused
     pub fn send_ecn(&mut self, buf: &[u8], ecn: Ecn) -> Result<usize, NetError>;               // 0.8.4: connected
     pub fn send_batch_ecn(&mut self, datagrams: &[OutgoingDatagram<'_>], ecn: Ecn) -> Result<usize, NetError>; // 0.8.4
+    pub const SEGMENTS_MAX: usize = 64;                                                         // 0.8.5
+    pub const SEGMENT_BYTES_MAX: usize = 65_507;                                                // 0.8.5
+    pub fn send_to_segments(&mut self, buf: &[u8], to: SocketAddr, segment: usize) -> Result<usize, NetError>; // 0.8.5: datagrams sent
+    pub fn send_to_segments_ecn(&mut self, buf: &[u8], to: SocketAddr, segment: usize, ecn: Ecn) -> Result<usize, NetError>; // 0.8.5
+    pub fn recv_segments(&mut self, buf: &mut [u8]) -> Result<Segments, NetError>;             // 0.8.5: the only receive with UdpOptions::gro
     pub fn join_multicast(&self, group: IpAddr, interface: MulticastInterface) -> Result<(), NetError>; // P2, 0.6.0
 }
 
@@ -2316,6 +2321,14 @@ pub enum Ecn { #[default] NotEct, Ect1, Ect0, Ce }                // 0.8.4: RFC 
 impl Ecn {
     pub const fn from_bits(bits: u8) -> Ecn;                       // the low two bits
     pub const fn bits(self) -> u8;
+}
+
+// 0.8.5: one run of datagrams of one source, each `segment` bytes but the last
+#[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segments { pub len: usize, pub count: usize, pub segment: usize, pub from: SocketAddr,
+                      pub destination: Option<IpAddr>, pub ecn: Ecn, pub truncated: bool }
+impl Segments {
+    pub fn datagrams<'a>(&self, buf: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + use<'a>;
 }
 
 #[non_exhaustive] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2342,6 +2355,7 @@ impl UdpOptions {
     pub fn receive_buffer(self, bytes: u32) -> Self;            // 0.8.3: SO_RCVBUF
     pub fn dont_fragment(self, on: bool) -> Self;               // 0.8.3: off by default; IP_PMTUDISC_PROBE on Linux
     pub fn ecn(self, on: bool) -> Self;                         // 0.8.4: off by default; read each datagram's ECN field
+    pub fn gro(self, on: bool) -> Self;                         // 0.8.5: off by default; receive coalesced runs
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpBudget { pub datagrams_per_sec: u32, pub bytes_per_sec: u32, pub burst: u32 }

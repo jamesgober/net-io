@@ -264,6 +264,9 @@ pub(crate) struct Meta {
     pub destination: Option<std::net::IpAddr>,
     /// Its ECN field: the low two bits of the TOS or traffic class byte.
     pub ecn: u8,
+    /// The size of each datagram of a coalesced run (receive offload), the last
+    /// possibly shorter; 0 for a single datagram.
+    pub segment: usize,
 }
 
 /// What a wait is for.

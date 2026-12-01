@@ -2208,18 +2208,20 @@ fn udp_loop(
         }
         let _ = sys::wait(socket.raw_sock(), Interest::Read, Some(&wake), None);
         for _ in 0..UDP_TURN {
-            let Ok(d) = socket.recv_from(&mut buf) else {
+            // One datagram, or a run of them with receive offload (`UdpOptions::gro`).
+            let Ok(run) = socket.recv_segments(&mut buf) else {
                 break;
             };
-            let mut cx = crate::udp::UdpContext {
-                socket: &mut socket,
-            };
-            let bytes = &buf[..d.len.min(65_536)];
-            let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session.on_datagram(&mut cx, d.from, bytes);
-            }));
-            // A session that panics loses this datagram, and the socket goes on.
-            let _ = called;
+            for bytes in run.datagrams(&buf) {
+                let mut cx = crate::udp::UdpContext {
+                    socket: &mut socket,
+                };
+                let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.on_datagram(&mut cx, run.from, bytes);
+                }));
+                // A session that panics loses this datagram, and the socket goes on.
+                let _ = called;
+            }
         }
     }
 }
