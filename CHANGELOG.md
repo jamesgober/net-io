@@ -11,6 +11,18 @@
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-01
+
+The send allowance per path, for QUIC. Additive: every 0.8 program builds
+unchanged.
+
+### Added
+
+- `UdpOptions::amplification_per_path`: count the send allowance of an
+  unverified peer per address and port, as QUIC does (RFC 9000 section 8),
+  instead of per address. Off by default. All ports of one address together
+  are still sent at most the factor times what they sent.
+
 ## [0.8.6] - 2026-12-01
 
 Packet info on Windows, and replies from a chosen local address. Additive:
@@ -841,7 +853,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.6...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.7...HEAD
+[0.8.7]: https://github.com/jamesgober/net-io/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/jamesgober/net-io/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/jamesgober/net-io/compare/v0.8.4...v0.8.5
 [0.8.4]: https://github.com/jamesgober/net-io/compare/v0.8.3...v0.8.4
