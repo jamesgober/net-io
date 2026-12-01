@@ -200,10 +200,14 @@ impl UdpOptions {
 
     /// `IPV6_V6ONLY` for an IPv6 address (on by default). Off, an IPv6 socket also
     /// receives IPv4; sources are reported as IPv4 and replies to them work.
-    /// Reports each datagram's destination address in [`Datagram::destination`], for a
-    /// socket bound to a wildcard that must answer from the address it was asked on.
-    /// One `recvmsg` per datagram instead of `recvfrom`. Unix only: `bind_with` fails
-    /// with `Unsupported` on Windows, and `recv_batch` does not fill it.
+    /// Reports each datagram's destination address in [`Datagram::destination`]
+    /// (normalized, as the source is), for a socket bound to a wildcard that must
+    /// answer from the address it was asked on ([`UdpSocket::send_to_from`]).
+    /// `IP_PKTINFO` and `IPV6_PKTINFO` (`IP_RECVDSTADDR` on FreeBSD); on an IPv6
+    /// socket that also carries IPv4, IPv4 datagrams are reported too, except on
+    /// systems that refuse IPv4 options on IPv6 sockets. Every receive call fills
+    /// it. Cost: one `recvmsg` (`WSARecvMsg` on Windows) per datagram instead of
+    /// `recvfrom`, with a control buffer it then walks.
     pub fn packet_info(mut self, on: bool) -> UdpOptions {
         self.packet_info = on;
         self
@@ -443,7 +447,7 @@ pub struct Segments {
     pub segment: usize,
     /// Their source, normalized.
     pub from: SocketAddr,
-    /// The local address they were sent to, with packet info (Unix).
+    /// The local address they were sent to, with packet info.
     pub destination: Option<IpAddr>,
     /// Their ECN field ([`Ecn::NotEct`] unless the socket reads it, [`UdpOptions::ecn`]).
     pub ecn: Ecn,
@@ -895,6 +899,7 @@ pub struct UdpSocket {
     ecn: bool,
     gro: bool,
     gso: Offload,
+    own: OwnSources,
     stats: UdpStats,
 }
 
@@ -983,24 +988,18 @@ impl UdpSocket {
             })?
             .collect();
         let mut last = NetError::NoAddresses;
-        if options.packet_info && !cfg!(unix) {
-            return Err(NetError::Unsupported {
-                feature: "UDP packet info",
-                platform: std::env::consts::OS,
-            });
-        }
         let packet_info = options.packet_info;
         let ecn = options.ecn;
         let gro = options.gro;
         for a in addrs {
             match sys::udp_bind(a, options.ipv6_only) {
                 Ok(inner) => {
-                    #[cfg(unix)]
-                    if packet_info {
-                        sys::udp_packet_info(inner.sock(), a.is_ipv6())
-                            .map_err(|e| NetError::from_os("setsockopt", e))?;
-                    }
                     let setsockopt = |e| NetError::from_os("setsockopt", e);
+                    let dual = a.is_ipv6() && !options.ipv6_only;
+                    if packet_info {
+                        sys::udp_packet_info(inner.sock(), a.is_ipv6(), dual)
+                            .map_err(setsockopt)?;
+                    }
                     let refused = sys::buffer_size_refused;
                     if let Some(bytes) = options.send_buffer {
                         let set = |n| sys::set_send_buffer(inner.sock(), n);
@@ -1010,7 +1009,6 @@ impl UdpSocket {
                         let set = |n| sys::set_receive_buffer(inner.sock(), n);
                         set_buffer_up_to(bytes, set, refused).map_err(setsockopt)?;
                     }
-                    let dual = a.is_ipv6() && !options.ipv6_only;
                     if options.dont_fragment {
                         sys::udp_dont_fragment(inner.sock(), a.is_ipv6(), dual)
                             .map_err(setsockopt)?;
@@ -1034,6 +1032,7 @@ impl UdpSocket {
                         ecn,
                         gro,
                         gso: Offload::Unknown,
+                        own: OwnSources::default(),
                         stats: UdpStats::default(),
                     });
                 }
@@ -1108,7 +1107,7 @@ impl UdpSocket {
                 len: m.len,
                 from,
                 truncated: m.truncated,
-                destination: m.destination,
+                destination: m.destination.map(normalize),
             };
             s.admit(from, m.len, m.truncated)
                 .then_some((datagram, Ecn::from_bits(m.ecn)))
@@ -1198,7 +1197,7 @@ impl UdpSocket {
             count,
             segment,
             from,
-            destination: m.destination,
+            destination: m.destination.map(normalize),
             ecn: Ecn::from_bits(m.ecn),
             truncated: m.truncated,
         };
@@ -1324,7 +1323,7 @@ impl UdpSocket {
                     len: r.len,
                     from,
                     truncated: r.truncated,
-                    destination: r.destination,
+                    destination: r.destination.map(normalize),
                 });
                 *mark = Ecn::from_bits(r.ecn);
                 filled += 1;
@@ -1512,7 +1511,7 @@ impl UdpSocket {
         to: SocketAddr,
         segment: usize,
     ) -> Result<usize, NetError> {
-        self.send_segments_marked(buf, to, segment, None)
+        self.send_segments_marked(buf, to, segment, None, None)
     }
 
     /// As [`UdpSocket::send_to_segments`], with `ecn` in the ECN field of each
@@ -1529,7 +1528,27 @@ impl UdpSocket {
         ecn: Ecn,
     ) -> Result<usize, NetError> {
         let bits = ecn.to_send()?;
-        self.send_segments_marked(buf, to, segment, Some(bits))
+        self.send_segments_marked(buf, to, segment, Some(bits), None)
+    }
+
+    /// As [`UdpSocket::send_to_segments_ecn`], each datagram from `source` (as
+    /// [`UdpSocket::send_to_from`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::send_to_segments_ecn`] and [`UdpSocket::send_to_from`].
+    pub fn send_to_segments_from(
+        &mut self,
+        buf: &[u8],
+        to: SocketAddr,
+        segment: usize,
+        source: IpAddr,
+        ecn: Ecn,
+    ) -> Result<usize, NetError> {
+        let bits = ecn.to_send()?;
+        let source = source_for(to, source)?;
+        self.own.check(source)?;
+        self.send_segments_marked(buf, to, segment, Some(bits), Some(source))
     }
 
     fn send_segments_marked(
@@ -1538,6 +1557,7 @@ impl UdpSocket {
         to: SocketAddr,
         segment: usize,
         ecn: Option<u8>,
+        source: Option<IpAddr>,
     ) -> Result<usize, NetError> {
         let invalid = |field, reason| Err(NetError::InvalidConfig { field, reason });
         if segment == 0 {
@@ -1571,7 +1591,7 @@ impl UdpSocket {
             });
         }
         let bytes = &buf[..(allowed * segment).min(buf.len())];
-        let n = self.send_run(bytes, self.wire(to), segment, allowed, ecn)?;
+        let n = self.send_run(bytes, self.wire(to), segment, allowed, ecn, source)?;
         self.stats.sent += n as u64;
         Ok(n)
     }
@@ -1585,6 +1605,7 @@ impl UdpSocket {
         segment: usize,
         count: usize,
         ecn: Option<u8>,
+        source: Option<IpAddr>,
     ) -> Result<usize, NetError> {
         if self.gso == Offload::Unknown {
             self.gso = if sys::udp_gso(self.inner.sock()) {
@@ -1595,7 +1616,8 @@ impl UdpSocket {
         }
         // More than one datagram means `segment` is under the 65,507 bytes allowed.
         if let (true, Ok(size)) = (count > 1 && self.gso == Offload::On, u16::try_from(segment)) {
-            match sys::udp_send_msg(self.inner.sock(), bytes, wire, true, ecn, Some(size)) {
+            let sock = self.inner.sock();
+            match sys::udp_send_msg(sock, bytes, wire, true, ecn, Some(size), source) {
                 Ok(_) => return Ok(count),
                 // Nothing was sent: the path cannot take it, so no send on this
                 // socket tries again.
@@ -1603,11 +1625,43 @@ impl UdpSocket {
                 Err(e) => return Err(NetError::from_os("sendmsg", e)),
             }
         }
-        self.send_each(bytes, wire, segment, ecn)
+        self.send_each(bytes, wire, segment, ecn, source)
+    }
+
+    /// One datagram per `segment` bytes: one `sendmmsg` on Linux when no source is
+    /// picked, else one system call each.
+    fn send_each(
+        &mut self,
+        bytes: &[u8],
+        wire: SocketAddr,
+        segment: usize,
+        ecn: Option<u8>,
+        source: Option<IpAddr>,
+    ) -> Result<usize, NetError> {
+        #[cfg(target_os = "linux")]
+        if source.is_none() {
+            return self.send_each_batched(bytes, wire, segment, ecn);
+        }
+        let mut sent = 0;
+        for chunk in bytes.chunks(segment) {
+            let result = if ecn.is_none() && source.is_none() {
+                self.inner.send_to(chunk, wire)
+            } else {
+                sys::udp_send_msg(self.inner.sock(), chunk, wire, true, ecn, None, source)
+            };
+            if let Err(e) = result {
+                if sent == 0 {
+                    return Err(NetError::from_os("sendto", e));
+                }
+                break;
+            }
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     #[cfg(target_os = "linux")]
-    fn send_each(
+    fn send_each_batched(
         &mut self,
         bytes: &[u8],
         wire: SocketAddr,
@@ -1628,31 +1682,6 @@ impl UdpSocket {
                 Err(e) if sent == 0 => return Err(NetError::from_os("sendmmsg", e)),
                 Err(_) => break,
             }
-        }
-        Ok(sent)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn send_each(
-        &mut self,
-        bytes: &[u8],
-        wire: SocketAddr,
-        segment: usize,
-        ecn: Option<u8>,
-    ) -> Result<usize, NetError> {
-        let mut sent = 0;
-        for chunk in bytes.chunks(segment) {
-            let result = match ecn {
-                Some(bits) => sys::udp_send_ecn(self.inner.sock(), chunk, wire, true, bits),
-                None => self.inner.send_to(chunk, wire),
-            };
-            if let Err(e) = result {
-                if sent == 0 {
-                    return Err(NetError::from_os("sendto", e));
-                }
-                break;
-            }
-            sent += 1;
         }
         Ok(sent)
     }
@@ -1761,6 +1790,54 @@ impl UdpSocket {
         }
         let wire = self.wire(peer);
         let n = sys::udp_send_ecn(self.inner.sock(), buf, wire, false, bits)
+            .map_err(|e| NetError::from_os("sendmsg", e))?;
+        self.stats.sent += 1;
+        Ok(n)
+    }
+
+    /// As [`UdpSocket::send_to_ecn`], from `source`, one of this host's addresses,
+    /// which becomes the datagram's source address: a socket bound to a wildcard
+    /// answers from the address it was asked on (read with
+    /// [`UdpOptions::packet_info`]). A multi-homed server needs it, and QUIC needs it
+    /// on every server, since a reply from another address is another path (RFC 9000
+    /// section 9). `IP_PKTINFO` (`IP_SENDSRCADDR` on FreeBSD) for a datagram that
+    /// goes out as IPv4, an IPv4-mapped destination included, and `IPV6_PKTINFO` for
+    /// an IPv6 one; the route picks the interface. On FreeBSD the socket must be
+    /// bound to a wildcard address. Cost: one more control record, at most 40 bytes.
+    ///
+    /// The system refuses an address the host does not own, except macOS, whose
+    /// kernel sends an IPv4 datagram from any address named in `IP_PKTINFO`. There
+    /// the socket checks an IPv4 source itself, by binding a throwaway socket to it,
+    /// and remembers up to four sources it checked for one second each. Cost on
+    /// macOS: a socket, a bind and a close the first time a source is used in each
+    /// second, a few microseconds (estimate); a lookup in four entries otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpSocket::send_to_ecn`]; `InvalidConfig` when `source` is not of the
+    /// family the datagram goes out as, or unspecified (nothing was sent or
+    /// charged); `Os` when the system refuses the address, as one not assigned to
+    /// this host (Windows refuses even an address it routes to itself, such as
+    /// 127.0.0.2).
+    pub fn send_to_from(
+        &mut self,
+        buf: &[u8],
+        to: SocketAddr,
+        source: IpAddr,
+        ecn: Ecn,
+    ) -> Result<usize, NetError> {
+        let bits = ecn.to_send()?;
+        let source = source_for(to, source)?;
+        self.own.check(source)?;
+        if !self.guard.charge(to, buf.len(), Instant::now()) {
+            self.stats.refused += 1;
+            return Err(NetError::Limit {
+                which: LimitKind::Amplification,
+            });
+        }
+        let wire = self.wire(to);
+        let sock = self.inner.sock();
+        let n = sys::udp_send_msg(sock, buf, wire, true, Some(bits), None, Some(source))
             .map_err(|e| NetError::from_os("sendmsg", e))?;
         self.stats.sent += 1;
         Ok(n)
@@ -1966,6 +2043,64 @@ where
 {
     fn open(&self, listener: &crate::tcp::ListenerInfo) -> Box<dyn UdpSession> {
         Box::new(self(listener))
+    }
+}
+
+/// `source`, normalized, when it is an address (not the unspecified one) of the
+/// family a datagram to `to` goes out as.
+fn source_for(to: SocketAddr, source: IpAddr) -> Result<IpAddr, NetError> {
+    let source = normalize(source);
+    if source.is_unspecified() {
+        return Err(NetError::InvalidConfig {
+            field: "source",
+            reason: ConfigReason::Zero,
+        });
+    }
+    if source.is_ipv4() != normalize(to.ip()).is_ipv4() {
+        return Err(NetError::InvalidConfig {
+            field: "source",
+            reason: ConfigReason::Inconsistent,
+        });
+    }
+    Ok(source)
+}
+
+/// Sources a socket checked are this host's, where the kernel does not check:
+/// macOS takes any IPv4 source in `IP_PKTINFO` and sends from it.
+#[derive(Debug, Default)]
+struct OwnSources {
+    seen: [Option<(IpAddr, Instant)>; OWN_SOURCES],
+}
+
+/// How many checked sources a socket remembers.
+const OWN_SOURCES: usize = 4;
+
+/// How long a checked source stays checked: an address the host gives up is
+/// refused again within this time.
+const OWN_SOURCE_FOR: Duration = Duration::from_secs(1);
+
+impl OwnSources {
+    /// `Ok` when `source` is this host's address, or the kernel checks it itself.
+    fn check(&mut self, source: IpAddr) -> Result<(), NetError> {
+        if !cfg!(target_os = "macos") || source.is_ipv6() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let fresh = |s: &Option<(IpAddr, Instant)>| matches!(*s, Some((a, at)) if a == source && now.duration_since(at) < OWN_SOURCE_FOR);
+        if self.seen.iter().any(fresh) {
+            return Ok(());
+        }
+        // Binding fails with EADDRNOTAVAIL for an address the host does not own.
+        drop(std::net::UdpSocket::bind((source, 0)).map_err(|e| NetError::from_os("bind", e))?);
+        let slot = self
+            .seen
+            .iter()
+            .position(|s| matches!(*s, Some((a, _)) if a == source))
+            .or_else(|| self.seen.iter().position(Option::is_none))
+            .or_else(|| (0..OWN_SOURCES).min_by_key(|&i| self.seen[i].map(|(_, at)| at)))
+            .unwrap_or(0);
+        self.seen[slot] = Some((source, now));
+        Ok(())
     }
 }
 
@@ -3119,30 +3254,180 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_packet_info_reports_the_destination() {
-        let mut server =
-            UdpSocket::bind_with("0.0.0.0:0", UdpOptions::new().packet_info(true)).unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let port = server.local_addr().unwrap().port();
-        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client.send_to(b"hi", ("127.0.0.1", port)).unwrap();
-        let mut buf = [0u8; 16];
-        let d = server.recv_from(&mut buf).unwrap();
-        assert_eq!(d.len, 2);
-        assert_eq!(d.destination, Some("127.0.0.1".parse().unwrap()));
+        // `sure`: the system reports this family on this socket (an IPv4 datagram on
+        // a dual-stack socket is reported where the system takes the IPv4 option).
+        let check = |at: &str, options: UdpOptions, client_at: &str, to: IpAddr, sure: bool| {
+            let Ok(mut server) = UdpSocket::bind_with(at, options.packet_info(true)) else {
+                return; // no IPv6 on this host
+            };
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let port = server.local_addr().unwrap().port();
+            let client = std::net::UdpSocket::bind(client_at).unwrap();
+            let want = |d: Option<IpAddr>| d == Some(to) || (!sure && d.is_none());
+            client.send_to(b"hi", (to, port)).unwrap();
+            let mut buf = [0u8; 16];
+            let d = server.recv_from(&mut buf).unwrap();
+            assert_eq!(d.len, 2);
+            assert!(want(d.destination), "{at}: {:?}", d.destination);
+            // A batch reports it too, and so does a run.
+            client.send_to(b"hi", (to, port)).unwrap();
+            let mut slots = [DatagramBuffer::new(&mut buf)];
+            assert_eq!(server.recv_batch(&mut slots).unwrap(), 1);
+            let d = slots[0].datagram.unwrap();
+            assert!(want(d.destination), "{at}: {:?}", d.destination);
+            client.send_to(b"hi", (to, port)).unwrap();
+            let run = server.recv_segments(&mut buf).unwrap();
+            assert!(want(run.destination), "{at}: {:?}", run.destination);
+        };
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6: IpAddr = "::1".parse().unwrap();
+        check("0.0.0.0:0", UdpOptions::new(), "127.0.0.1:0", v4, true);
+        check("[::]:0", UdpOptions::new(), "[::1]:0", v6, true);
+        let dual = UdpOptions::new().ipv6_only(false);
+        let sure = cfg!(any(target_os = "linux", windows));
+        check("[::]:0", dual.clone(), "[::1]:0", v6, true);
+        // Normalized: the IPv4 address, not its mapped form.
+        check("[::]:0", dual, "127.0.0.1:0", v4, sure);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn test_packet_info_is_refused_on_windows() {
-        assert!(matches!(
-            UdpSocket::bind_with("127.0.0.1:0", UdpOptions::new().packet_info(true)),
-            Err(NetError::Unsupported { .. })
-        ));
+    fn test_replies_go_from_the_chosen_address() {
+        // Linux takes any address of 127.0.0.0/8 as its own, so a reply from
+        // 127.0.0.2 shows the address was picked; elsewhere only 127.0.0.1 is one.
+        let other = if cfg!(target_os = "linux") {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let other: IpAddr = other.parse().unwrap();
+        let check = |at: &str, options: UdpOptions, client_at: &str, source: IpAddr| {
+            let Ok(mut server) = UdpSocket::bind_with(at, options) else {
+                return; // no IPv6 on this host
+            };
+            let port = server.local_addr().unwrap().port();
+            let mut client = UdpSocket::bind_with(client_at, UdpOptions::new().ecn(true)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let to = client.local_addr().unwrap();
+            server.mark_verified(to);
+            let from = SocketAddr::new(normalize(source), port);
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                server.send_to_from(b"one", to, source, Ecn::Ect0).unwrap(),
+                3
+            );
+            let (d, mark) = client.recv_from_ecn(&mut buf).unwrap();
+            assert_eq!(
+                (d.from, mark, &buf[..d.len]),
+                (from, Ecn::Ect0, &b"one"[..])
+            );
+            for offload in [Offload::Unknown, Offload::Off] {
+                server.gso = offload;
+                let sent = server.send_to_segments_from(b"aabbc", to, 2, source, Ecn::Ect1);
+                assert_eq!(sent.unwrap(), 3, "{at}");
+                for want in [&b"aa"[..], b"bb", b"c"] {
+                    let (d, mark) = client.recv_from_ecn(&mut buf).unwrap();
+                    assert_eq!(
+                        (d.from, mark, &buf[..d.len]),
+                        (from, Ecn::Ect1, want),
+                        "{at}"
+                    );
+                }
+            }
+            // A source of the other family is refused before anything is charged.
+            let wrong: IpAddr = if normalize(source).is_ipv4() {
+                "::1".parse().unwrap()
+            } else {
+                "127.0.0.1".parse().unwrap()
+            };
+            let sent = server.stats().sent;
+            let refused = |r: Result<usize, NetError>| {
+                matches!(
+                    r,
+                    Err(NetError::InvalidConfig {
+                        field: "source",
+                        ..
+                    })
+                )
+            };
+            assert!(refused(server.send_to_from(b"x", to, wrong, Ecn::NotEct)));
+            assert!(refused(server.send_to_segments_from(
+                b"xy",
+                to,
+                1,
+                wrong,
+                Ecn::NotEct
+            )));
+            let any = match wrong {
+                IpAddr::V4(_) => IpAddr::from([0u8; 16]),
+                IpAddr::V6(_) => IpAddr::from([0u8; 4]),
+            };
+            assert!(refused(server.send_to_from(b"x", to, any, Ecn::NotEct)));
+            assert_eq!(server.stats().sent, sent);
+            // An address not of this host is refused (on macOS by the socket's own
+            // check for IPv4), and nothing arrives from it.
+            let foreign = if normalize(source).is_ipv4() {
+                IpAddr::from([192, 0, 2, 1])
+            } else {
+                IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])
+            };
+            let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
+            let r = server.send_to_segments_from(b"xy", to, 1, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
+            // A checked source keeps working, and the check holds each time.
+            assert_eq!(
+                server.send_to_from(b"one", to, source, Ecn::Ect0).unwrap(),
+                3
+            );
+            let (d, _) = client.recv_from_ecn(&mut buf).unwrap();
+            assert_eq!((d.from, &buf[..d.len]), (from, &b"one"[..]), "{at}");
+            let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
+        };
+        let v6: IpAddr = "::1".parse().unwrap();
+        check("0.0.0.0:0", UdpOptions::new(), "127.0.0.1:0", other);
+        check("[::]:0", UdpOptions::new(), "[::1]:0", v6);
+        // IPv4 through a socket that carries both, the source given either way.
+        let dual = UdpOptions::new().ipv6_only(false);
+        check("[::]:0", dual.clone(), "127.0.0.1:0", other);
+        let mapped = match other {
+            IpAddr::V4(a) => IpAddr::V6(a.to_ipv6_mapped()),
+            v6 => v6,
+        };
+        check("[::]:0", dual, "127.0.0.1:0", mapped);
+    }
+
+    #[test]
+    fn test_own_sources_remember_four_and_forget() {
+        let mut own = OwnSources::default();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        own.check(local).unwrap();
+        own.check(local).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(own.seen.iter().flatten().count(), 1);
+            assert!(own.check(IpAddr::from([192, 0, 2, 1])).is_err());
+            assert_eq!(own.seen.iter().flatten().count(), 1);
+            // A stale entry is checked again and refreshed in place.
+            let old = Instant::now().checked_sub(OWN_SOURCE_FOR * 2);
+            if let Some(old) = old {
+                own.seen[0] = Some((local, old));
+                own.check(local).unwrap();
+                assert!(own.seen[0].is_some_and(|(_, at)| at > old));
+                assert_eq!(own.seen.iter().flatten().count(), 1);
+            }
+        } else {
+            // The kernel checks: nothing is remembered.
+            assert_eq!(own.seen.iter().flatten().count(), 0);
+        }
+        // IPv6 sources are the kernel's to check everywhere.
+        own.check("::1".parse().unwrap()).unwrap();
+        assert!(own.seen.iter().flatten().all(|(a, _)| a.is_ipv4()));
     }
 
     /// One IPv6 /64 is one source by default: a host that rotates its interface

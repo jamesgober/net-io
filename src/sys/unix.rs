@@ -171,6 +171,11 @@ mod c {
     pub const IP_PKTINFO_TYPE: c_int = 8;
     #[cfg(feature = "udp")]
     pub const PKTINFO_ADDR_AT: usize = 8;
+    /// On send, `in_pktinfo`'s `ipi_spec_dst` picks the source address.
+    #[cfg(feature = "udp")]
+    pub const PKTINFO_SRC_AT: usize = 4;
+    #[cfg(feature = "udp")]
+    pub const PKTINFO_LEN: usize = 12;
     #[cfg(feature = "udp")]
     pub const IPV6_RECVPKTINFO: c_int = 49;
     #[cfg(feature = "udp")]
@@ -293,6 +298,10 @@ mod c {
     pub const IP_PKTINFO_TYPE: c_int = 26;
     #[cfg(all(feature = "udp", target_os = "macos"))]
     pub const PKTINFO_ADDR_AT: usize = 8;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const PKTINFO_SRC_AT: usize = 4;
+    #[cfg(all(feature = "udp", target_os = "macos"))]
+    pub const PKTINFO_LEN: usize = 12;
     /// `IP_RECVDSTADDR`: FreeBSD's record is the address alone.
     #[cfg(all(feature = "udp", target_os = "freebsd"))]
     pub const IP_RECVPKTINFO: c_int = 7;
@@ -300,6 +309,11 @@ mod c {
     pub const IP_PKTINFO_TYPE: c_int = 7;
     #[cfg(all(feature = "udp", target_os = "freebsd"))]
     pub const PKTINFO_ADDR_AT: usize = 0;
+    /// On send the same value is `IP_SENDSRCADDR`, also a bare `in_addr`.
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const PKTINFO_SRC_AT: usize = 0;
+    #[cfg(all(feature = "udp", target_os = "freebsd"))]
+    pub const PKTINFO_LEN: usize = 4;
     #[cfg(all(feature = "udp", target_os = "macos"))]
     pub const IPV6_RECVPKTINFO: c_int = 61;
     #[cfg(all(feature = "udp", target_os = "freebsd"))]
@@ -974,11 +988,18 @@ pub(crate) fn udp_send_many(
     Ok(n.unsigned_abs() as usize)
 }
 
-/// Asks for each datagram's destination address.
+/// Asks for each datagram's destination address. An IPv6 socket that also carries
+/// IPv4 (`dual`) asks for the IPv4 record too where the system takes the option on
+/// an IPv6 socket (Linux reports IPv4 datagrams in the IPv6 record, mapped).
 #[cfg(feature = "udp")]
-pub(crate) fn udp_packet_info(sock: Sock<'_>, v6: bool) -> io::Result<()> {
+pub(crate) fn udp_packet_info(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
     if v6 {
-        set_int(sock, c::IPPROTO_IPV6, c::IPV6_RECVPKTINFO, 1)
+        set_int(sock, c::IPPROTO_IPV6, c::IPV6_RECVPKTINFO, 1)?;
+        if dual {
+            // Best effort, as for the don't-fragment bit.
+            let _ = set_int(sock, c::IPPROTO_IP, c::IP_RECVPKTINFO, 1);
+        }
+        Ok(())
     } else {
         set_int(sock, c::IPPROTO_IP, c::IP_RECVPKTINFO, 1)
     }
@@ -1211,12 +1232,8 @@ fn put_cmsg(out: &mut [u8], level: c_int, ty: c_int, data: &[u8]) -> usize {
 /// the byte (DSCP) is zero. Returns the bytes written.
 #[cfg(feature = "udp")]
 fn put_ecn(out: &mut [u8], to: SocketAddr, ecn: u8) -> usize {
-    let v4 = match to {
-        SocketAddr::V4(_) => true,
-        SocketAddr::V6(a) => a.ip().to_ipv4_mapped().is_some(),
-    };
     let ecn = ecn & 3;
-    if v4 {
+    if goes_as_v4(to) {
         // FreeBSD takes the TOS record as one byte, Linux and macOS as an int.
         #[cfg(target_os = "freebsd")]
         let data = [ecn];
@@ -1233,16 +1250,53 @@ fn put_ecn(out: &mut [u8], to: SocketAddr, ecn: u8) -> usize {
     }
 }
 
+/// Whether a datagram to `to` goes out as IPv4: an IPv4 destination, or an
+/// IPv4-mapped one on an IPv6 socket.
+#[cfg(feature = "udp")]
+fn goes_as_v4(to: SocketAddr) -> bool {
+    match to {
+        SocketAddr::V4(_) => true,
+        SocketAddr::V6(a) => a.ip().to_ipv4_mapped().is_some(),
+    }
+}
+
+/// Writes the record that picks a datagram's source address: `IP_PKTINFO` (its
+/// `ipi_spec_dst`) on Linux and macOS and `IP_SENDSRCADDR` on FreeBSD for an IPv4
+/// datagram, an IPv4-mapped destination included, and `IPV6_PKTINFO` for an IPv6
+/// one, with interface index zero (the route picks it). A source of the other
+/// family writes nothing (the caller checked). Returns the bytes written.
+#[cfg(feature = "udp")]
+fn put_source(out: &mut [u8], to: SocketAddr, source: std::net::IpAddr) -> usize {
+    match (goes_as_v4(to), source) {
+        (true, std::net::IpAddr::V4(a)) => {
+            let mut data = [0u8; 12];
+            data[c::PKTINFO_SRC_AT..c::PKTINFO_SRC_AT + 4].copy_from_slice(&a.octets());
+            put_cmsg(
+                out,
+                c::IPPROTO_IP,
+                c::IP_PKTINFO_TYPE,
+                &data[..c::PKTINFO_LEN],
+            )
+        }
+        (false, std::net::IpAddr::V6(a)) => {
+            let mut data = [0u8; 20];
+            data[..16].copy_from_slice(&a.octets());
+            put_cmsg(out, c::IPPROTO_IPV6, c::IPV6_PKTINFO_TYPE, &data)
+        }
+        _ => 0,
+    }
+}
+
 /// Room for one ECN record, per message of a batch.
 #[cfg(all(feature = "udp", target_os = "linux"))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct EcnControl([u8; 32]);
 
-/// Room for an ECN record and a segment record.
+/// Room for an ECN record, a segment record, and a source record.
 #[cfg(feature = "udp")]
 #[repr(C, align(8))]
-struct SendControl([u8; 64]);
+struct SendControl([u8; 128]);
 
 /// Sends one datagram to `to` with `ecn` in its ECN field, through `sendmsg`.
 /// Without `named`, the message names no address: a send on a connected socket to
@@ -1255,13 +1309,13 @@ pub(crate) fn udp_send_ecn(
     named: bool,
     ecn: u8,
 ) -> io::Result<usize> {
-    udp_send_msg(sock, buf, to, named, Some(ecn), None)
+    udp_send_msg(sock, buf, to, named, Some(ecn), None, None)
 }
 
 /// Sends `buf` to `to` (as [`udp_send_ecn`] for `named`) through `sendmsg`, with
-/// `ecn` in the ECN field when given, and split by the kernel into datagrams of
+/// `ecn` in the ECN field when given, split by the kernel into datagrams of
 /// `segment` bytes, the last possibly shorter, when given (`UDP_SEGMENT`; only
-/// where [`udp_gso`] said yes).
+/// where [`udp_gso`] said yes), and from `source` when given.
 #[cfg(feature = "udp")]
 pub(crate) fn udp_send_msg(
     sock: Sock<'_>,
@@ -1270,13 +1324,17 @@ pub(crate) fn udp_send_msg(
     named: bool,
     ecn: Option<u8>,
     segment: Option<u16>,
+    source: Option<std::net::IpAddr>,
 ) -> io::Result<usize> {
     let mut addr = [0u8; 28];
     let addr_len = encode_addr(to, &mut addr);
-    let mut control = SendControl([0; 64]);
+    let mut control = SendControl([0; 128]);
     let mut used = 0;
     if let Some(ecn) = ecn {
         used += put_ecn(&mut control.0, to, ecn);
+    }
+    if let Some(source) = source {
+        used += put_source(&mut control.0[used..], to, source);
     }
     #[cfg(target_os = "linux")]
     if let Some(segment) = segment {
@@ -3875,7 +3933,7 @@ mod layout {
         put_cmsg(&mut short.0, c::IPPROTO_IP, tos_type, &[3]);
         assert_eq!(parse_control(&short.0[..cmsg_len(0)]), (None, 0, 0));
         // What a send writes: the record the destination's family calls for.
-        let mut out = SendControl([0; 64]);
+        let mut out = SendControl([0; 128]);
         let v4: SocketAddr = "192.0.2.1:9".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:9".parse().unwrap();
         let v6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
@@ -3941,6 +3999,11 @@ mod layout {
                 c::PKTINFO_ADDR_AT,
                 std::mem::offset_of!(libc::in_pktinfo, ipi_addr)
             );
+            assert_eq!(
+                c::PKTINFO_SRC_AT,
+                std::mem::offset_of!(libc::in_pktinfo, ipi_spec_dst)
+            );
+            assert_eq!(c::PKTINFO_LEN, size_of::<libc::in_pktinfo>());
         }
         #[cfg(target_os = "freebsd")]
         {
@@ -3948,7 +4011,10 @@ mod layout {
             assert_eq!(c::IP_RECVPKTINFO, libc::IP_RECVDSTADDR);
             assert_eq!(c::IP_PKTINFO_TYPE, libc::IP_RECVDSTADDR);
             assert_eq!(c::PKTINFO_ADDR_AT, 0);
+            assert_eq!(c::IP_PKTINFO_TYPE, libc::IP_SENDSRCADDR);
+            assert_eq!((c::PKTINFO_SRC_AT, c::PKTINFO_LEN), (0, 4));
         }
+        assert_eq!(size_of::<libc::in6_pktinfo>(), 20);
     }
 
     #[cfg(feature = "udp")]
