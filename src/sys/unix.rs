@@ -184,6 +184,16 @@ mod c {
     #[cfg(feature = "udp")]
     pub const IPV6_RECVTCLASS: c_int = 66;
     #[cfg(feature = "udp")]
+    pub const SOL_UDP: c_int = 17;
+    /// Segmentation offload on send: a record (or option) of a `u16`.
+    #[cfg(feature = "udp")]
+    pub const UDP_SEGMENT: c_int = 103;
+    /// Receive offload: the option, and the record of an int with the size.
+    #[cfg(feature = "udp")]
+    pub const UDP_GRO: c_int = 104;
+    #[cfg(feature = "udp")]
+    pub const EIO: c_int = 5;
+    #[cfg(feature = "udp")]
     pub const IP_MTU_DISCOVER: c_int = 10;
     #[cfg(feature = "udp")]
     pub const IPV6_MTU_DISCOVER: c_int = 23;
@@ -908,10 +918,10 @@ pub(crate) fn udp_recv_many(
     for i in 0..n {
         let len = msgs[i].len as usize;
         let used = msgs[i].hdr.msg_controllen.min(128);
-        let (destination, ecn) = if control {
+        let (destination, ecn, segment) = if control {
             parse_control(&controls.0[i][..used])
         } else {
-            (None, 0)
+            (None, 0, 0)
         };
         out[i] = decode_addr(&addrs.0[i], msgs[i].hdr.msg_namelen).map(|from| super::Meta {
             len,
@@ -919,6 +929,7 @@ pub(crate) fn udp_recv_many(
             truncated: msgs[i].hdr.msg_flags & c::MSG_TRUNC != 0,
             destination,
             ecn,
+            segment,
         });
     }
     Ok(n)
@@ -1020,6 +1031,48 @@ pub(crate) fn udp_ecn(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
     }
 }
 
+/// Asks the kernel to hand over runs of datagrams it coalesced (`UDP_GRO`, Linux
+/// 5.0), each with a record of the datagrams' size.
+#[cfg(all(feature = "udp", target_os = "linux"))]
+pub(crate) fn udp_gro(sock: Sock<'_>) -> io::Result<()> {
+    set_int(sock, c::SOL_UDP, c::UDP_GRO, 1)
+}
+
+/// No receive offload here: every receive holds one datagram.
+#[cfg(all(feature = "udp", not(target_os = "linux")))]
+pub(crate) fn udp_gro(_sock: Sock<'_>) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether the kernel splits one send into datagrams (`UDP_SEGMENT`, Linux 4.18).
+/// A kernel without it skips a control message of a level it does not know and
+/// would send the whole buffer as one datagram, so the option is read first.
+#[cfg(all(feature = "udp", target_os = "linux"))]
+pub(crate) fn udp_gso(sock: Sock<'_>) -> bool {
+    get_int(sock, c::SOL_UDP, c::UDP_SEGMENT).is_ok()
+}
+
+/// No segmentation offload here.
+#[cfg(all(feature = "udp", not(target_os = "linux")))]
+pub(crate) fn udp_gso(_sock: Sock<'_>) -> bool {
+    false
+}
+
+/// Whether a segmented send was refused for the path rather than the request:
+/// Linux answers `EIO`, before sending anything, when the device cannot checksum
+/// the segments or the route goes through IPsec.
+#[cfg(feature = "udp")]
+pub(crate) fn gso_refused(e: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    let refused = e.raw_os_error() == Some(c::EIO);
+    #[cfg(not(target_os = "linux"))]
+    let refused = {
+        let _ = e;
+        false
+    };
+    refused
+}
+
 /// Room for a packet-info record and an ECN record of either family.
 #[cfg(feature = "udp")]
 #[repr(C, align(8))]
@@ -1055,22 +1108,24 @@ pub(crate) fn udp_recv_meta(sock: Sock<'_>, buf: &mut [u8]) -> io::Result<super:
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     #[allow(clippy::unnecessary_cast)] // u32 off Linux
     let used = (msg.msg_controllen as usize).min(control.0.len());
-    let (destination, ecn) = parse_control(&control.0[..used]);
+    let (destination, ecn, segment) = parse_control(&control.0[..used]);
     Ok(super::Meta {
         len: n.unsigned_abs(),
         from,
         truncated: msg.msg_flags & c::MSG_TRUNC != 0,
         destination,
         ecn,
+        segment,
     })
 }
 
-/// Walks the control messages for a packet-info record and an ECN record
-/// (`IP_TOS` on Linux and `IP_RECVTOS` on the BSDs, one byte; `IPV6_TCLASS`, an
-/// int). Lengths are the kernel's, and checked against the bytes it reported.
+/// Walks the control messages for a packet-info record, an ECN record (`IP_TOS`
+/// on Linux and `IP_RECVTOS` on the BSDs, one byte; `IPV6_TCLASS`, an int), and on
+/// Linux a `UDP_GRO` record (an int, the size of each coalesced datagram). Lengths
+/// are the kernel's, and checked against the bytes it reported.
 #[cfg(feature = "udp")]
-fn parse_control(control: &[u8]) -> (Option<std::net::IpAddr>, u8) {
-    let (mut destination, mut ecn) = (None, 0);
+fn parse_control(control: &[u8]) -> (Option<std::net::IpAddr>, u8, usize) {
+    let (mut destination, mut ecn, mut segment) = (None, 0, 0);
     let mut at = 0;
     while at + size_of::<CmsgHdr>() <= control.len() {
         let word =
@@ -1102,10 +1157,24 @@ fn parse_control(control: &[u8]) -> (Option<std::net::IpAddr>, u8) {
             || (level == c::IPPROTO_IPV6 && ty == c::IPV6_TCLASS)
         {
             ecn = traffic_class(data) & 3;
+        } else if gro_record(level, ty) {
+            if let Some(v) = data.get(..4).and_then(|v| <[u8; 4]>::try_from(v).ok()) {
+                segment = usize::try_from(i32::from_ne_bytes(v)).unwrap_or(0);
+            }
         }
         at += cmsg_align(len);
     }
-    (destination, ecn)
+    (destination, ecn, segment)
+}
+
+#[cfg(all(feature = "udp", target_os = "linux"))]
+fn gro_record(level: c_int, ty: c_int) -> bool {
+    level == c::SOL_UDP && ty == c::UDP_GRO
+}
+
+#[cfg(all(feature = "udp", not(target_os = "linux")))]
+fn gro_record(_level: c_int, _ty: c_int) -> bool {
+    false
 }
 
 /// The TOS or traffic class byte of a record: one byte, or a native-endian int.
@@ -1164,11 +1233,16 @@ fn put_ecn(out: &mut [u8], to: SocketAddr, ecn: u8) -> usize {
     }
 }
 
-/// Room for one ECN record.
-#[cfg(feature = "udp")]
+/// Room for one ECN record, per message of a batch.
+#[cfg(all(feature = "udp", target_os = "linux"))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct EcnControl([u8; 32]);
+
+/// Room for an ECN record and a segment record.
+#[cfg(feature = "udp")]
+#[repr(C, align(8))]
+struct SendControl([u8; 64]);
 
 /// Sends one datagram to `to` with `ecn` in its ECN field, through `sendmsg`.
 /// Without `named`, the message names no address: a send on a connected socket to
@@ -1181,10 +1255,42 @@ pub(crate) fn udp_send_ecn(
     named: bool,
     ecn: u8,
 ) -> io::Result<usize> {
+    udp_send_msg(sock, buf, to, named, Some(ecn), None)
+}
+
+/// Sends `buf` to `to` (as [`udp_send_ecn`] for `named`) through `sendmsg`, with
+/// `ecn` in the ECN field when given, and split by the kernel into datagrams of
+/// `segment` bytes, the last possibly shorter, when given (`UDP_SEGMENT`; only
+/// where [`udp_gso`] said yes).
+#[cfg(feature = "udp")]
+pub(crate) fn udp_send_msg(
+    sock: Sock<'_>,
+    buf: &[u8],
+    to: SocketAddr,
+    named: bool,
+    ecn: Option<u8>,
+    segment: Option<u16>,
+) -> io::Result<usize> {
     let mut addr = [0u8; 28];
     let addr_len = encode_addr(to, &mut addr);
-    let mut control = EcnControl([0; 32]);
-    let used = put_ecn(&mut control.0, to, ecn);
+    let mut control = SendControl([0; 64]);
+    let mut used = 0;
+    if let Some(ecn) = ecn {
+        used += put_ecn(&mut control.0, to, ecn);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(segment) = segment {
+        used += put_cmsg(
+            &mut control.0[used..],
+            c::SOL_UDP,
+            c::UDP_SEGMENT,
+            &segment.to_ne_bytes(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    if segment.is_some() {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
     let iov = [IoSlice::new(buf)];
     let msg = MsgHdr {
         msg_name: if named {
@@ -1195,7 +1301,11 @@ pub(crate) fn udp_send_ecn(
         msg_namelen: if named { addr_len } else { 0 },
         msg_iov: iov.as_ptr().cast::<IoSlice<'static>>(),
         msg_iovlen: 1,
-        msg_control: control.0.as_mut_ptr().cast::<c_void>(),
+        msg_control: if used == 0 {
+            std::ptr::null_mut()
+        } else {
+            control.0.as_mut_ptr().cast::<c_void>()
+        },
         #[cfg(target_os = "linux")]
         msg_controllen: used,
         #[cfg(not(target_os = "linux"))]
@@ -1208,8 +1318,8 @@ pub(crate) fn udp_send_ecn(
     let flags = 0;
     retry_interrupted(|| {
         // SAFETY: `msg` points at `addr` (its encoded length) or at no name, one iovec
-        // over `buf`, and `control` holding one record of `used` bytes; all live for the call and
-        // the kernel only reads them; `sock` is open.
+        // over `buf`, and `control` holding `used` bytes of records (or no control);
+        // all live for the call and the kernel only reads them; `sock` is open.
         let n = unsafe { sendmsg(sock.as_raw_fd(), &raw const msg, flags) };
         if n < 0 {
             Err(io::Error::last_os_error())
@@ -3740,7 +3850,7 @@ mod layout {
         };
         let a = put_cmsg(&mut control.0, c::IPPROTO_IP, tos_type, &[0b1010_1101]);
         assert_eq!(a, cmsg_space(1));
-        assert_eq!(parse_control(&control.0[..a]), (None, 0b01));
+        assert_eq!(parse_control(&control.0[..a]), (None, 0b01, 0));
         let b = put_cmsg(
             &mut control.0[a..],
             c::IPPROTO_IPV6,
@@ -3748,13 +3858,24 @@ mod layout {
             &0x2e_i32.to_ne_bytes(),
         );
         // The later record wins; each is read at its own alignment.
-        assert_eq!(parse_control(&control.0[..a + b]), (None, 0b10));
+        assert_eq!(parse_control(&control.0[..a + b]), (None, 0b10, 0));
+        // A receive offload record gives the size of each coalesced datagram.
+        #[cfg(target_os = "linux")]
+        {
+            let g = put_cmsg(
+                &mut control.0[a + b..],
+                c::SOL_UDP,
+                c::UDP_GRO,
+                &1_200_i32.to_ne_bytes(),
+            );
+            assert_eq!(parse_control(&control.0[..a + b + g]), (None, 0b10, 1_200));
+        }
         // A record that claims more than the buffer holds ends the walk.
         let mut short = Control([0; 128]);
         put_cmsg(&mut short.0, c::IPPROTO_IP, tos_type, &[3]);
-        assert_eq!(parse_control(&short.0[..cmsg_len(0)]), (None, 0));
+        assert_eq!(parse_control(&short.0[..cmsg_len(0)]), (None, 0, 0));
         // What a send writes: the record the destination's family calls for.
-        let mut out = EcnControl([0; 32]);
+        let mut out = SendControl([0; 64]);
         let v4: SocketAddr = "192.0.2.1:9".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:9".parse().unwrap();
         let v6: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
@@ -3788,6 +3909,10 @@ mod layout {
         #[cfg(target_os = "linux")]
         {
             assert_eq!(c::IP_MTU_DISCOVER, libc::IP_MTU_DISCOVER);
+            assert_eq!(c::SOL_UDP, libc::SOL_UDP);
+            assert_eq!(c::UDP_SEGMENT, libc::UDP_SEGMENT);
+            assert_eq!(c::UDP_GRO, libc::UDP_GRO);
+            assert_eq!(c::EIO, libc::EIO);
             assert_eq!(c::IPV6_MTU_DISCOVER, libc::IPV6_MTU_DISCOVER);
             assert_eq!(c::IP_PMTUDISC_PROBE, libc::IP_PMTUDISC_PROBE);
             assert_eq!(c::IPV6_PMTUDISC_PROBE, libc::IPV6_PMTUDISC_PROBE);

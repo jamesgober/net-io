@@ -230,7 +230,7 @@ Done:
 
 ## v0.8.0 - Alpha
 
-Released as `0.8.0` on 2026-11-18 (D-230). The exit below is counted from that date. `0.8.3` (2026-11-29): quic-net's UDP requests, socket buffer sizes and the don't-fragment bit (D-236, D-237). `0.8.4` (2026-11-29): ECN for UDP, read and set per datagram (D-238). `0.8.1` (2026-11-18): `close_door` admits nothing after it returns (D-231); `0.7.3` carries the same fix. `0.8.2` (2026-11-20): UDP sockets on the reactor driver (D-233, D-234) and each feature building alone (D-235).
+Released as `0.8.0` on 2026-11-18 (D-230). The exit below is counted from that date. `0.8.3` (2026-11-29): quic-net's UDP requests, socket buffer sizes and the don't-fragment bit (D-236, D-237). `0.8.4` (2026-11-29): ECN for UDP, read and set per datagram (D-238). `0.8.5` (2026-12-01): UDP segmentation and receive offload (D-239). `0.8.1` (2026-11-18): `close_door` admits nothing after it returns (D-231); `0.7.3` carries the same fix. `0.8.2` (2026-11-20): UDP sockets on the reactor driver (D-233, D-234) and each feature building alone (D-235).
 
 Exit: two consumers in daily use for two weeks without a net-io defect of severity medium or above.
 
@@ -260,7 +260,7 @@ Exit: DIRECTIVES done item 10 (the web stack and one non-HTTP service used the A
 Items: API frozen until 2.0; MSRV frozen (a raise is a major change).
 
 ## After 1.0 (P3, additive)
-io_uring driver (feature `uring`, D-015), NUMA-aware pools, UDP GSO/GRO, kTLS hand-off, `notsent_lowat`, `quickack`, client TCP Fast Open, Linux abstract sockets, FreeBSD accept filters and `SO_REUSEPORT_LB`, `SO_ATTACH_REUSEPORT_CBPF` steering, hardware CRC32C, a public `Wheel`, `dscp`.
+io_uring driver (feature `uring`, D-015), NUMA-aware pools, kTLS hand-off, `notsent_lowat`, `quickack`, client TCP Fast Open, Linux abstract sockets, FreeBSD accept filters and `SO_REUSEPORT_LB`, `SO_ATTACH_REUSEPORT_CBPF` steering, hardware CRC32C, a public `Wheel`, `dscp`.
 
 ---
 

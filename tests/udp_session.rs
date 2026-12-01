@@ -69,6 +69,43 @@ fn test_udp_only_server_echoes_and_survives_a_panic() {
 }
 
 /// The guard stands on a server: a reply never outgrows what the source sent.
+/// With receive offload on the listener, the session still gets each datagram of
+/// a run on its own.
+#[test]
+fn test_offloaded_runs_reach_the_session_one_datagram_at_a_time() {
+    let seen = Arc::new(AtomicU32::new(0));
+    let count = seen.clone();
+    let server = ServerBuilder::new()
+        .listener(ListenerSpec::udp(
+            "127.0.0.1:0",
+            UdpOptions::new().gro(true),
+        ))
+        .udp_sessions(move |_: &ListenerInfo| Echo(count.clone()))
+        .gate(AllowAll)
+        .build()
+        .expect("build");
+    server.open_door().expect("open");
+    let to = udp_addr(&server);
+    let mut c = net_io::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    c.set_read_timeout(Some(WAIT)).expect("timeout");
+    c.mark_verified(to);
+    let sent = c
+        .send_to_segments(b"aaaabbbbccccddddee", to, 4)
+        .expect("send");
+    assert_eq!(sent, 5);
+    let mut back = [0u8; 16];
+    let mut echoes: Vec<Vec<u8>> = (0..5)
+        .map(|_| {
+            let d = c.recv_from(&mut back).expect("echo");
+            back[..d.len].to_vec()
+        })
+        .collect();
+    echoes.sort();
+    let want: Vec<&[u8]> = vec![b"aaaa", b"bbbb", b"cccc", b"dddd", b"ee"];
+    assert_eq!(echoes, want);
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
+}
+
 #[test]
 fn test_door_and_guard() {
     struct Amplify;

@@ -220,8 +220,8 @@ pub use tls::{
 pub use trusted::TrustedProxies;
 #[cfg(feature = "udp")]
 pub use udp::{
-    Datagram, DatagramBuffer, Ecn, MulticastInterface, OutgoingDatagram, UdpBudget, UdpContext,
-    UdpOptions, UdpSession, UdpSessionFactory, UdpSocket, UdpStats,
+    Datagram, DatagramBuffer, Ecn, MulticastInterface, OutgoingDatagram, Segments, UdpBudget,
+    UdpContext, UdpOptions, UdpSession, UdpSessionFactory, UdpSocket, UdpStats,
 };
 
 /// Crate version string, populated by Cargo at build time.

@@ -114,6 +114,15 @@ pub(super) mod c {
     pub const IPV6_ECN: i32 = 50;
     #[cfg(feature = "udp")]
     pub const MSG_TRUNC: u32 = 0x100;
+    /// Segmentation offload on send: the option, and a record of a `DWORD`.
+    #[cfg(feature = "udp")]
+    pub const UDP_SEND_MSG_SIZE: i32 = 2;
+    /// Receive offload: the largest run the stack may coalesce.
+    #[cfg(feature = "udp")]
+    pub const UDP_RECV_MAX_COALESCED_SIZE: i32 = 3;
+    /// The record of a coalesced run: a `DWORD`, the size of each datagram.
+    #[cfg(feature = "udp")]
+    pub const UDP_COALESCED_INFO: i32 = 3;
     #[cfg(feature = "udp")]
     pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
     pub const IPPROTO_IP: i32 = 0;
@@ -1538,6 +1547,38 @@ pub(crate) fn udp_ecn(sock: Sock<'_>, v6: bool, dual: bool) -> io::Result<()> {
     }
 }
 
+/// The largest run the stack may coalesce on receive: the most a UDP datagram can
+/// carry.
+#[cfg(feature = "udp")]
+const COALESCED_MAX: i32 = 65_527;
+
+/// Asks the stack to hand over runs of datagrams it coalesced
+/// (`UDP_RECV_MAX_COALESCED_SIZE`), each with a `UDP_COALESCED_INFO` record.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_gro(sock: Sock<'_>) -> io::Result<()> {
+    set_int(
+        sock,
+        c::IPPROTO_UDP,
+        c::UDP_RECV_MAX_COALESCED_SIZE,
+        COALESCED_MAX,
+    )
+}
+
+/// Whether the stack splits one send into datagrams (`UDP_SEND_MSG_SIZE`). A stack
+/// without it might send the whole buffer as one datagram, so the option is read
+/// first.
+#[cfg(feature = "udp")]
+pub(crate) fn udp_gso(sock: Sock<'_>) -> bool {
+    get_int(sock, c::IPPROTO_UDP, c::UDP_SEND_MSG_SIZE).is_ok()
+}
+
+/// A segmented send is never refused for the path here: the stack segments in
+/// software where the device cannot.
+#[cfg(feature = "udp")]
+pub(crate) fn gso_refused(_e: &io::Error) -> bool {
+    false
+}
+
 /// Room for the control messages of one datagram, aligned for `WSACMSGHDR`.
 #[cfg(feature = "udp")]
 #[repr(C, align(8))]
@@ -1601,18 +1642,22 @@ pub(crate) fn udp_recv_meta(sock: Sock<'_>, buf: &mut [u8]) -> io::Result<super:
     let from = decode_addr(&addr.0, msg.namelen)
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     let used = (msg.control.len as usize).min(control.0.len());
+    let (ecn, segment) = parse_control(&control.0[..used]);
     Ok(super::Meta {
         len: got as usize,
         from,
         truncated,
         destination: None,
-        ecn: ecn_in(&control.0[..used]),
+        ecn,
+        segment,
     })
 }
 
-/// The ECN record among a datagram's control messages (an `INT`), or 0.
+/// The ECN record among a datagram's control messages (an `INT`), or 0, and the
+/// size of each datagram of a coalesced run (a `DWORD`), or 0.
 #[cfg(feature = "udp")]
-fn ecn_in(control: &[u8]) -> u8 {
+fn parse_control(control: &[u8]) -> (u8, usize) {
+    let (mut ecn, mut segment) = (0, 0);
     let mut at = 0;
     while at + CMSG_HDR <= control.len() {
         let field = |o: usize, n: usize| control.get(at + o..at + o + n);
@@ -1626,17 +1671,33 @@ fn ecn_in(control: &[u8]) -> u8 {
         if len < CMSG_HDR {
             break;
         }
-        let ours = (level == c::IPPROTO_IP && ty == c::IP_ECN)
+        let value = control
+            .get(at + CMSG_HDR..at + CMSG_HDR + 4)
+            .filter(|_| len >= CMSG_HDR + 4)
+            .map(|v| u32::from_ne_bytes(v.try_into().unwrap_or([0; 4])));
+        let ecn_record = (level == c::IPPROTO_IP && ty == c::IP_ECN)
             || (level == c::IPPROTO_IPV6 && ty == c::IPV6_ECN);
-        if ours {
-            if let Some(v) = control.get(at + CMSG_HDR..at + CMSG_HDR + 4) {
-                let v = i32::from_ne_bytes(v.try_into().unwrap_or([0; 4]));
-                return v.to_le_bytes()[0] & 3;
+        if let Some(v) = value {
+            if ecn_record {
+                ecn = v.to_le_bytes()[0] & 3;
+            } else if level == c::IPPROTO_UDP && ty == c::UDP_COALESCED_INFO {
+                segment = v as usize;
             }
         }
         at += (len + 7) & !7;
     }
-    0
+    (ecn, segment)
+}
+
+/// Writes one record of a 4-byte value at the start of `out`; returns
+/// `WSA_CMSG_SPACE(4)`, 24.
+#[cfg(feature = "udp")]
+fn put_record(out: &mut [u8], level: i32, ty: i32, value: u32) -> usize {
+    out[..8].copy_from_slice(&((CMSG_HDR + 4) as u64).to_ne_bytes());
+    out[8..12].copy_from_slice(&level.to_ne_bytes());
+    out[12..16].copy_from_slice(&ty.to_ne_bytes());
+    out[16..20].copy_from_slice(&value.to_ne_bytes());
+    24
 }
 
 /// Sends one datagram to `to` with `ecn` in its ECN field, through `WSASendMsg`:
@@ -1651,6 +1712,22 @@ pub(crate) fn udp_send_ecn(
     named: bool,
     ecn: u8,
 ) -> io::Result<usize> {
+    udp_send_msg(sock, buf, to, named, Some(ecn), None)
+}
+
+/// Sends `buf` to `to` (as [`udp_send_ecn`] for `named`) through `WSASendMsg`,
+/// with `ecn` in the ECN field when given, and split by the stack into datagrams
+/// of `segment` bytes, the last possibly shorter, when given (`UDP_SEND_MSG_SIZE`;
+/// only where [`udp_gso`] said yes).
+#[cfg(feature = "udp")]
+pub(crate) fn udp_send_msg(
+    sock: Sock<'_>,
+    buf: &[u8],
+    to: SocketAddr,
+    named: bool,
+    ecn: Option<u8>,
+    segment: Option<u16>,
+) -> io::Result<usize> {
     let mut addr = [0u8; 28];
     let addr_len = encode_addr(to, &mut addr);
     let v4 = match to {
@@ -1663,10 +1740,14 @@ pub(crate) fn udp_send_ecn(
         (c::IPPROTO_IPV6, c::IPV6_ECN)
     };
     let mut control = Control([0; 64]);
-    control.0[..8].copy_from_slice(&((CMSG_HDR + 4) as u64).to_ne_bytes());
-    control.0[8..12].copy_from_slice(&level.to_ne_bytes());
-    control.0[12..16].copy_from_slice(&ty.to_ne_bytes());
-    control.0[16..20].copy_from_slice(&i32::from(ecn & 3).to_ne_bytes());
+    let mut used = 0;
+    if let Some(ecn) = ecn {
+        used += put_record(&mut control.0, level, ty, u32::from(ecn & 3));
+    }
+    if let Some(segment) = segment {
+        let at = &mut control.0[used..];
+        used += put_record(at, c::IPPROTO_UDP, c::UDP_SEND_MSG_SIZE, u32::from(segment));
+    }
     let mut data = WsaBuf {
         len: u32::try_from(buf.len()).unwrap_or(u32::MAX),
         buf: buf.as_ptr().cast_mut(),
@@ -1681,16 +1762,20 @@ pub(crate) fn udp_send_ecn(
         buffers: &raw mut data,
         count: 1,
         control: WsaBuf {
-            // `WSA_CMSG_SPACE(sizeof(INT))`.
-            len: 24,
-            buf: control.0.as_mut_ptr(),
+            len: used as u32,
+            buf: if used == 0 {
+                std::ptr::null_mut()
+            } else {
+                control.0.as_mut_ptr()
+            },
         },
         flags: 0,
     };
     let mut sent = 0u32;
     // SAFETY: `msg` points at `addr` (its encoded length) or at no name, one buffer
-    // over `buf` (the call only reads it), and `control` (one 24-byte record); all live for the call,
-    // which is not overlapped; `sock` is open.
+    // over `buf` (the call only reads it), and `control` (`used` bytes of 24-byte
+    // records, or none); all live for the call, which is not overlapped; `sock` is
+    // open.
     cvt(unsafe {
         WSASendMsg(
             raw(sock),
@@ -2119,6 +2204,12 @@ mod layout {
         assert_eq!(c::IP_ECN as i64, ws::IP_ECN as i64);
         assert_eq!(c::IPV6_ECN as i64, ws::IPV6_ECN as i64);
         assert_eq!(c::MSG_TRUNC as i64, ws::MSG_TRUNC as i64);
+        assert_eq!(c::UDP_SEND_MSG_SIZE as i64, ws::UDP_SEND_MSG_SIZE as i64);
+        assert_eq!(
+            c::UDP_RECV_MAX_COALESCED_SIZE as i64,
+            ws::UDP_RECV_MAX_COALESCED_SIZE as i64
+        );
+        assert_eq!(c::UDP_COALESCED_INFO as i64, ws::UDP_COALESCED_INFO as i64);
         assert_eq!(
             c::SIO_GET_EXTENSION_FUNCTION_POINTER as i64,
             ws::SIO_GET_EXTENSION_FUNCTION_POINTER as i64
