@@ -3323,6 +3323,13 @@ mod tests {
             if normalize(source).is_ipv4() {
                 let foreign = IpAddr::from([192, 0, 2, 1]);
                 let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
+                if r.is_ok() {
+                    client
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    let got = client.recv_from(&mut buf).map(|d| (d.from, d.len));
+                    panic!("PROBE {at}: send {r:?}, client got {got:?}");
+                }
                 assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
             }
         };
