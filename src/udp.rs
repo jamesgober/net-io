@@ -73,6 +73,7 @@ impl UdpBudget {
 pub struct UdpOptions {
     factor: u8,
     window: Duration,
+    per_path: bool,
     source: UdpBudget,
     first: u32,
     prefix: PrefixPolicy,
@@ -104,6 +105,7 @@ impl UdpOptions {
         UdpOptions {
             factor: 1,
             window: Duration::from_secs(10),
+            per_path: false,
             source: UdpBudget::SOURCE_DEFAULT,
             first: 16,
             prefix: PrefixPolicy::DEFAULT,
@@ -125,6 +127,22 @@ impl UdpOptions {
     /// back to it (1 by default, at most 3; decision D-034).
     pub fn amplification_factor(mut self, factor: u8) -> UdpOptions {
         self.factor = factor;
+        self
+    }
+
+    /// Counts the send allowance per path, the address and the port, instead of
+    /// per address (off by default). QUIC counts it so (RFC 9000 section 8): a
+    /// second port of the same address gets nothing from what the first sent. What
+    /// all ports of one address may be sent together stays the factor times what
+    /// they sent, as it is per address. Off, a reply may go to another port of the
+    /// address it came from, as some protocols need (TFTP answers from a new port,
+    /// and a client may ask from one port to be answered on another). Cost: one
+    /// allowance entry per path instead of per address, from the same
+    /// [`UdpOptions::source_table`]; a source that sends from many ports takes as
+    /// many entries as an IPv6 source that sends from many addresses of its /64
+    /// does now.
+    pub fn amplification_per_path(mut self, on: bool) -> UdpOptions {
+        self.per_path = on;
         self
     }
 
@@ -191,7 +209,7 @@ impl UdpOptions {
     }
 
     /// How many sources are tracked (65,536 by default): budgets per source
-    /// prefix and send allowances per address, each table bounded by this,
+    /// prefix and send allowances per address (or path), each table bounded by this,
     /// about 200 bytes per source in all (12.5 MiB for a full default table).
     pub fn source_table(mut self, entries: u32) -> UdpOptions {
         self.table = entries;
@@ -714,7 +732,7 @@ impl<K: Copy + Eq + Hash, V> Clock<K, V> {
 #[derive(Debug)]
 struct Guard {
     budgets: Clock<PrefixKey, Bucket>,
-    allowances: Clock<IpAddr, Allowance>,
+    allowances: Clock<PeerKey, Allowance>,
     proofs: HashMap<PeerKey, u32>,
     proved: Vec<Proof>,
     proof_hand: usize,
@@ -737,11 +755,31 @@ impl Guard {
         }
     }
 
-    /// Charges a received datagram from `ip` (normalized); `false` drops it.
-    /// `overflow` is set when its prefix found no room in the table. Only an
-    /// admitted datagram marks its entries recently used and counts toward the
-    /// send allowance of its address.
+    /// The allowance a datagram from or to `peer` counts toward: its normalized
+    /// address, and its port with [`UdpOptions::amplification_per_path`].
+    fn allowance_key(&self, peer: SocketAddr) -> PeerKey {
+        let (ip, port) = peer_key(peer);
+        (ip, if self.options.per_path { port } else { 0 })
+    }
+
+    /// As [`Guard::admit`], from port 0.
+    #[cfg(test)]
     fn admit(&mut self, ip: IpAddr, len: usize, now: Instant, overflow: &mut bool) -> bool {
+        self.admit_from(SocketAddr::new(ip, 0), len, now, overflow)
+    }
+
+    /// Charges a received datagram from `from`; `false` drops it. `overflow` is
+    /// set when its prefix found no room in the table. Only an admitted datagram
+    /// marks its entries recently used and counts toward the send allowance of
+    /// its address (or path).
+    fn admit_from(
+        &mut self,
+        from: SocketAddr,
+        len: usize,
+        now: Instant,
+        overflow: &mut bool,
+    ) -> bool {
+        let ip = normalize(from.ip());
         let source = self.options.source;
         let key = PrefixKey::of(ip, self.options.prefix);
         let fresh = Bucket::starting(&source, self.options.first, now);
@@ -770,7 +808,8 @@ impl Guard {
         // no send allowance: strangers in a full table could otherwise pool one.
         let Some(i) = at else { return true };
         self.budgets.slots[i].referenced = true;
-        if let Some((j, known)) = self.allowances.find_or_insert(ip, Allowance::new(now)) {
+        let path = self.allowance_key(from);
+        if let Some((j, known)) = self.allowances.find_or_insert(path, Allowance::new(now)) {
             if known {
                 self.allowances.turn();
             }
@@ -784,13 +823,13 @@ impl Guard {
     }
 
     /// Whether `len` bytes may go to `to` now. A verified peer is not limited; to
-    /// anyone else the bytes are charged against the allowance of its IP, so a
-    /// short send leaves it smaller, never larger.
+    /// anyone else the bytes are charged against the allowance of its IP (or
+    /// path), so a short send leaves it smaller, never larger.
     fn charge(&mut self, to: SocketAddr, len: usize, now: Instant) -> bool {
         if self.is_verified(to, now) {
             return true;
         }
-        let Some(i) = self.allowances.get(&normalize(to.ip())) else {
+        let Some(i) = self.allowances.get(&self.allowance_key(to)) else {
             return len == 0;
         };
         let window = self.options.window;
@@ -1228,7 +1267,7 @@ impl UdpSocket {
         let mut overflow = false;
         let admitted = self
             .guard
-            .admit(from.ip(), len, Instant::now(), &mut overflow);
+            .admit_from(from, len, Instant::now(), &mut overflow);
         if overflow {
             self.stats.overflow += 1;
         }
@@ -2187,6 +2226,7 @@ pub(crate) fn fuzz_udp(data: &[u8]) {
             burst: 4,
         })
         .new_source_burst(u32::from(head[2] >> 5) + 1)
+        .amplification_per_path(head[0] & 0x80 != 0)
         .source_prefix(match (head[1] >> 3) & 3 {
             1 => PrefixPolicy::HOST,
             2 => PrefixPolicy::new(24, 48).unwrap_or(PrefixPolicy::DEFAULT),
@@ -2216,7 +2256,7 @@ pub(crate) fn fuzz_udp(data: &[u8]) {
             0 => {
                 let mut overflow = false;
                 let from = crate::addr::normalize_socket(peer);
-                if guard.admit(from.ip(), arg, now, &mut overflow) {
+                if guard.admit_from(from, arg, now, &mut overflow) {
                     admitted += 1;
                 }
             }
@@ -2224,7 +2264,7 @@ pub(crate) fn fuzz_udp(data: &[u8]) {
                 let verified = guard.is_verified(peer, now);
                 let sent = guard.charge(peer, arg, now);
                 if sent && !verified && arg > 0 {
-                    let i = guard.allowances.index[&normalize(peer.ip())] as usize;
+                    let i = guard.allowances.index[&guard.allowance_key(peer)] as usize;
                     let e = &guard.allowances.slots[i].value;
                     let allowed = u64::from(options.factor)
                         .saturating_mul(e.received[0].saturating_add(e.received[1]));
@@ -2261,16 +2301,18 @@ pub(crate) fn fuzz_udp(data: &[u8]) {
         }
         assert_eq!(guard.allowances.index.len(), guard.allowances.slots.len());
         assert!(guard.allowances.slots.len() <= options.table as usize);
-        for (ip, &i) in &guard.allowances.index {
+        for (&(ip, port), &i) in &guard.allowances.index {
             assert_eq!(
-                guard.allowances.slots[i as usize].key, *ip,
+                guard.allowances.slots[i as usize].key,
+                (ip, port),
                 "index points elsewhere"
             );
+            assert!(options.per_path || port == 0, "a port in a key per address");
             assert!(
                 guard
                     .budgets
                     .index
-                    .contains_key(&PrefixKey::of(*ip, options.prefix))
+                    .contains_key(&PrefixKey::of(ip, options.prefix))
                     || guard.budgets.slots.len() == options.table as usize,
                 "an allowance with no budget in a table with room"
             );
@@ -2417,6 +2459,41 @@ mod tests {
         // Two windows later it is gone.
         assert!(g.admit(ip(3), 100, t, &mut o));
         assert!(!g.charge(at(3, 9), 1, t + 3 * w));
+    }
+
+    #[test]
+    fn test_amplification_per_path_keeps_ports_apart() {
+        let t = Instant::now();
+        let from = |port| SocketAddr::new(ip(1), port);
+        let mapped = |port| {
+            SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+                port,
+            )
+        };
+        // Per address (the default): a reply may go to another port of the address.
+        let mut g = Guard::new(UdpOptions::new().amplification_factor(3), t);
+        let mut o = false;
+        assert!(g.admit_from(from(5000), 100, t, &mut o));
+        assert!(g.charge(from(6000), 200, t));
+        assert!(g.charge(from(5000), 100, t));
+        assert!(!g.charge(from(7000), 1, t));
+        // Per path: each port has what it sent, and no more.
+        let options = UdpOptions::new()
+            .amplification_factor(3)
+            .amplification_per_path(true);
+        let mut g = Guard::new(options, t);
+        assert!(g.admit_from(from(5000), 100, t, &mut o));
+        assert!(!g.charge(from(6000), 1, t));
+        assert!(g.admit_from(from(6000), 10, t, &mut o));
+        assert!(!g.charge(from(6000), 31, t));
+        assert!(g.charge(from(6000), 30, t));
+        // The mapped form of the address is the same path.
+        assert!(g.charge(mapped(5000), 300, t));
+        assert!(!g.charge(from(5000), 1, t));
+        // Together the ports were sent the factor times what they sent, as per
+        // address.
+        assert_eq!(g.allowances.slots.len(), 2);
     }
 
     #[test]
