@@ -899,6 +899,7 @@ pub struct UdpSocket {
     ecn: bool,
     gro: bool,
     gso: Offload,
+    own: OwnSources,
     stats: UdpStats,
 }
 
@@ -1031,6 +1032,7 @@ impl UdpSocket {
                         ecn,
                         gro,
                         gso: Offload::Unknown,
+                        own: OwnSources::default(),
                         stats: UdpStats::default(),
                     });
                 }
@@ -1545,6 +1547,7 @@ impl UdpSocket {
     ) -> Result<usize, NetError> {
         let bits = ecn.to_send()?;
         let source = source_for(to, source)?;
+        self.own.check(source)?;
         self.send_segments_marked(buf, to, segment, Some(bits), Some(source))
     }
 
@@ -1802,6 +1805,13 @@ impl UdpSocket {
     /// an IPv6 one; the route picks the interface. On FreeBSD the socket must be
     /// bound to a wildcard address. Cost: one more control record, at most 40 bytes.
     ///
+    /// The system refuses an address the host does not own, except macOS, whose
+    /// kernel sends an IPv4 datagram from any address named in `IP_PKTINFO`. There
+    /// the socket checks an IPv4 source itself, by binding a throwaway socket to it,
+    /// and remembers up to four sources it checked for one second each. Cost on
+    /// macOS: a socket, a bind and a close the first time a source is used in each
+    /// second, a few microseconds (estimate); a lookup in four entries otherwise.
+    ///
     /// # Errors
     ///
     /// As [`UdpSocket::send_to_ecn`]; `InvalidConfig` when `source` is not of the
@@ -1818,6 +1828,7 @@ impl UdpSocket {
     ) -> Result<usize, NetError> {
         let bits = ecn.to_send()?;
         let source = source_for(to, source)?;
+        self.own.check(source)?;
         if !self.guard.charge(to, buf.len(), Instant::now()) {
             self.stats.refused += 1;
             return Err(NetError::Limit {
@@ -2052,6 +2063,45 @@ fn source_for(to: SocketAddr, source: IpAddr) -> Result<IpAddr, NetError> {
         });
     }
     Ok(source)
+}
+
+/// Sources a socket checked are this host's, where the kernel does not check:
+/// macOS takes any IPv4 source in `IP_PKTINFO` and sends from it.
+#[derive(Debug, Default)]
+struct OwnSources {
+    seen: [Option<(IpAddr, Instant)>; OWN_SOURCES],
+}
+
+/// How many checked sources a socket remembers.
+const OWN_SOURCES: usize = 4;
+
+/// How long a checked source stays checked: an address the host gives up is
+/// refused again within this time.
+const OWN_SOURCE_FOR: Duration = Duration::from_secs(1);
+
+impl OwnSources {
+    /// `Ok` when `source` is this host's address, or the kernel checks it itself.
+    fn check(&mut self, source: IpAddr) -> Result<(), NetError> {
+        if !cfg!(target_os = "macos") || source.is_ipv6() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let fresh = |s: &Option<(IpAddr, Instant)>| matches!(*s, Some((a, at)) if a == source && now.duration_since(at) < OWN_SOURCE_FOR);
+        if self.seen.iter().any(fresh) {
+            return Ok(());
+        }
+        // Binding fails with EADDRNOTAVAIL for an address the host does not own.
+        drop(std::net::UdpSocket::bind((source, 0)).map_err(|e| NetError::from_os("bind", e))?);
+        let slot = self
+            .seen
+            .iter()
+            .position(|s| matches!(*s, Some((a, _)) if a == source))
+            .or_else(|| self.seen.iter().position(Option::is_none))
+            .or_else(|| (0..OWN_SOURCES).min_by_key(|&i| self.seen[i].map(|(_, at)| at)))
+            .unwrap_or(0);
+        self.seen[slot] = Some((source, now));
+        Ok(())
+    }
 }
 
 fn past(deadline: Option<Instant>) -> bool {
@@ -3319,19 +3369,26 @@ mod tests {
             };
             assert!(refused(server.send_to_from(b"x", to, any, Ecn::NotEct)));
             assert_eq!(server.stats().sent, sent);
-            // An address not of this host is the system's to refuse.
-            if normalize(source).is_ipv4() {
-                let foreign = IpAddr::from([192, 0, 2, 1]);
-                let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
-                if r.is_ok() {
-                    client
-                        .set_read_timeout(Some(Duration::from_millis(500)))
-                        .unwrap();
-                    let got = client.recv_from(&mut buf).map(|d| (d.from, d.len));
-                    panic!("PROBE {at}: send {r:?}, client got {got:?}");
-                }
-                assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
-            }
+            // An address not of this host is refused (on macOS by the socket's own
+            // check for IPv4), and nothing arrives from it.
+            let foreign = if normalize(source).is_ipv4() {
+                IpAddr::from([192, 0, 2, 1])
+            } else {
+                IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])
+            };
+            let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
+            let r = server.send_to_segments_from(b"xy", to, 1, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
+            // A checked source keeps working, and the check holds each time.
+            assert_eq!(
+                server.send_to_from(b"one", to, source, Ecn::Ect0).unwrap(),
+                3
+            );
+            let (d, _) = client.recv_from_ecn(&mut buf).unwrap();
+            assert_eq!((d.from, &buf[..d.len]), (from, &b"one"[..]), "{at}");
+            let r = server.send_to_from(b"x", to, foreign, Ecn::NotEct);
+            assert!(matches!(r, Err(NetError::Os { .. })), "{at}: {r:?}");
         };
         let v6: IpAddr = "::1".parse().unwrap();
         check("0.0.0.0:0", UdpOptions::new(), "127.0.0.1:0", other);
@@ -3344,6 +3401,33 @@ mod tests {
             v6 => v6,
         };
         check("[::]:0", dual, "127.0.0.1:0", mapped);
+    }
+
+    #[test]
+    fn test_own_sources_remember_four_and_forget() {
+        let mut own = OwnSources::default();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        own.check(local).unwrap();
+        own.check(local).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(own.seen.iter().flatten().count(), 1);
+            assert!(own.check(IpAddr::from([192, 0, 2, 1])).is_err());
+            assert_eq!(own.seen.iter().flatten().count(), 1);
+            // A stale entry is checked again and refreshed in place.
+            let old = Instant::now().checked_sub(OWN_SOURCE_FOR * 2);
+            if let Some(old) = old {
+                own.seen[0] = Some((local, old));
+                own.check(local).unwrap();
+                assert!(own.seen[0].is_some_and(|(_, at)| at > old));
+                assert_eq!(own.seen.iter().flatten().count(), 1);
+            }
+        } else {
+            // The kernel checks: nothing is remembered.
+            assert_eq!(own.seen.iter().flatten().count(), 0);
+        }
+        // IPv6 sources are the kernel's to check everywhere.
+        own.check("::1".parse().unwrap()).unwrap();
+        assert!(own.seen.iter().flatten().all(|(a, _)| a.is_ipv4()));
     }
 
     /// One IPv6 /64 is one source by default: a host that rotates its interface

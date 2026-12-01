@@ -22,7 +22,9 @@ every 0.8 program builds unchanged.
   from a chosen local address, so a socket bound to a wildcard answers from
   the address it was asked on (`IP_PKTINFO`, `IP_SENDSRCADDR` on FreeBSD,
   `IPV6_PKTINFO`). A source of the other family, or an unspecified one, is
-  refused with `InvalidConfig` before anything is sent.
+  refused with `InvalidConfig` before anything is sent. An address the host
+  does not own is refused with `Os` on every system: macOS does not check an
+  IPv4 source itself, so the socket checks it there.
 - `UdpOptions::packet_info` on Windows (`IP_PKTINFO` and `IPV6_PKTINFO`
   through `WSARecvMsg`). `bind_with` no longer refuses it there.
 - On a dual-stack socket, packet info asks for IPv4 datagrams' destination
