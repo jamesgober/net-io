@@ -60,10 +60,24 @@ jobs:
           cargo run --example gate
           cargo run --example unix_socket
           cargo run --example offload_completer
+      - name: Doc (default features)
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - name: Doc (all features)
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package and build what would be published
+        run: cargo package
 
   shim:
     name: Fault injection (${{ matrix.os }})
