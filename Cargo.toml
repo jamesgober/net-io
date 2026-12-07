@@ -123,7 +123,7 @@ required-features = ["proxy", "reactor"]
 # LINTS
 # #################################
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_io_loom)", "cfg(net_io_shim)", "cfg(net_io_force_blocking)", "cfg(fuzzing)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_io_loom)", "cfg(net_io_shim)", "cfg(net_io_force_blocking)", "cfg(net_io_sanitizer)", "cfg(fuzzing)"] }
 
 
 # RELEASE PROFILE

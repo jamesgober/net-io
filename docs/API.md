@@ -220,7 +220,7 @@ println!("net-io {}", net_io::VERSION);
 pub fn release_free_memory() -> bool;
 ```
 
-Gives the C allocator's free memory back to the system, and returns `true` when it released any. On Linux with glibc it is `malloc_trim(0)`: glibc keeps freed memory in its arenas for reuse, so a process that was busy once can hold far more from the system than it uses. On musl, macOS, FreeBSD, and Windows it does nothing and returns `false`, so a caller needs no `cfg`. It acts on the C allocator only: under another `#[global_allocator]` it releases nothing of what Rust allocated. For an idle tick (once a minute when the process had no work), never a hot path (D-243).
+Gives the C allocator's free memory back to the system, and returns `true` when it released any. On Linux with glibc it is `malloc_trim(0)`: glibc keeps freed memory in its arenas for reuse, so a process that was busy once can hold far more from the system than it uses. On musl, macOS, FreeBSD, and Windows it does nothing and returns `false`, so a caller needs no `cfg`. It acts on glibc's allocator only: under another `#[global_allocator]`, or a sanitizer that replaces `malloc`, it releases nothing of what Rust allocated. For an idle tick (once a minute when the process had no work), never a hot path (D-243).
 
 | Grade | Tier | Version | Cost |
 |---|---|---|---|
