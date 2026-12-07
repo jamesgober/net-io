@@ -33,6 +33,7 @@ What differs between operating systems, what net-io does about it, and what an o
 - **Fast open** needs `net.ipv4.tcp_fastopen` to include the server bit (2). A client's first data can be replayed by the network: turn it on only for requests that are safe to run twice.
 - **`per_worker`** builds a `SO_REUSEPORT` group, so the kernel's hash decides the balance, and with `ServerBuilder::placement` each socket takes what its worker's CPU received. Reactor only (`InvalidConfig` on the blocking driver). Each worker accepts on its own socket in its own loop, so a connection never crosses threads, and a slow gate `admit` delays that worker's other connections. Closing one socket of a group resets the connections queued on it, so such a listener cannot be handed off, and `remove_listener` returns once every worker has closed its socket.
 - **Batches.** `recv_batch` and `send_batch` are `recvmmsg` and `sendmmsg`; elsewhere they are a loop that makes the socket non-blocking and then puts it back in the mode it found it in (D-222).
+- **Free memory.** glibc keeps freed memory in its arenas, so a process that was busy once can hold far more from the system than it uses. `release_free_memory` (0.8.8) calls `malloc_trim(0)` to give it back; on musl, and on every other platform, it does nothing and returns `false`.
 
 ## macOS
 

@@ -11,6 +11,18 @@
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-07
+
+Returning the allocator's free memory. Additive: every 0.8 program builds
+unchanged.
+
+### Added
+
+- `release_free_memory()`: on Linux with glibc, `malloc_trim(0)`, which gives
+  the arenas' free memory back to the system; `true` when it released any. On
+  musl, macOS, FreeBSD, and Windows a no-op that returns `false`. For an idle
+  tick, not a hot path: it locks each arena in turn.
+
 ## [0.8.7] - 2026-12-01
 
 The send allowance per path, for QUIC. Additive: every 0.8 program builds
@@ -853,7 +865,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.7...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.8...HEAD
+[0.8.8]: https://github.com/jamesgober/net-io/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/jamesgober/net-io/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/jamesgober/net-io/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/jamesgober/net-io/compare/v0.8.4...v0.8.5

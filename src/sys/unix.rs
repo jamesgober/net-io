@@ -681,6 +681,8 @@ unsafe extern "C" {
     #[cfg(feature = "local")]
     fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
     fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn malloc_trim(pad: usize) -> c_int;
     #[cfg(target_os = "linux")]
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     #[cfg(any(feature = "local", feature = "udp"))]
@@ -2767,6 +2769,26 @@ pub(crate) fn descriptor_limit() -> Option<u64> {
     }
 }
 
+/// Returns the C allocator's free memory to the system: glibc's `malloc_trim(0)`,
+/// which releases the whole free pages inside every arena and the free top of
+/// the main heap. `true` when it released any. Elsewhere (musl, macOS, FreeBSD)
+/// a no-op that returns `false`.
+pub(crate) fn release_free_memory() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: malloc_trim(3) (glibc) takes a byte count by value, reads no
+        // memory of ours, and changes only the allocator's own state, taking each
+        // arena's lock in turn, so it is sound from any thread at any time; live
+        // allocations are untouched. It returns 1 when memory was released, else 0.
+        let ret = unsafe { malloc_trim(0) };
+        ret == 1
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
 /// A wake-up channel: a datagram socket pair. Waits include its receive end, and
 /// `wake` sends one byte to end them.
 #[derive(Debug)]
@@ -4053,6 +4075,13 @@ mod layout {
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
         let theirs = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
         assert!(theirs >= ours && theirs - ours < 1_000_000);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn test_layout_malloc_trim_matches_libc() {
+        let _: unsafe extern "C" fn(usize) -> c_int = malloc_trim;
+        let _: unsafe extern "C" fn(libc::size_t) -> c_int = libc::malloc_trim;
     }
 
     #[test]

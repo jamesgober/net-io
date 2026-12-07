@@ -214,6 +214,23 @@ The crate version, populated by Cargo at build time. P0, Tier 1, `0.1.0`.
 println!("net-io {}", net_io::VERSION);
 ```
 
+### `release_free_memory`
+
+```rust
+pub fn release_free_memory() -> bool;
+```
+
+Gives the C allocator's free memory back to the system, and returns `true` when it released any. On Linux with glibc it is `malloc_trim(0)`: glibc keeps freed memory in its arenas for reuse, so a process that was busy once can hold far more from the system than it uses. On musl, macOS, FreeBSD, and Windows it does nothing and returns `false`, so a caller needs no `cfg`. It acts on the C allocator only: under another `#[global_allocator]` it releases nothing of what Rust allocated. For an idle tick (once a minute when the process had no work), never a hot path (D-243).
+
+| Grade | Tier | Version | Cost |
+|---|---|---|---|
+| P2 | 2 | `0.8.8` | nothing unless called; a call locks each glibc arena in turn, so a thread allocating from the arena being trimmed waits, and takes from microseconds to milliseconds with the size of the heap [est.]; released pages are faulted in again on the next growth |
+
+```rust
+// An idle tick: give back what the last burst left free.
+let _released = net_io::release_free_memory();
+```
+
 ### `listen`
 
 ```rust
