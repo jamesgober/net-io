@@ -168,7 +168,8 @@ jobs:
             sanitizer: thread
             build_std: "-Zbuild-std"
     env:
-      RUSTFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
+      # `net_io_sanitizer` skips the one test that needs glibc's own allocator.
+      RUSTFLAGS: "-Zsanitizer=${{ matrix.sanitizer }} --cfg net_io_sanitizer"
       TSAN_OPTIONS: "report_signal_unsafe=0"
     steps:
       - uses: actions/checkout@v5

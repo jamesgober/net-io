@@ -93,6 +93,7 @@ mod link;
 mod local;
 #[cfg(all(windows, feature = "local"))]
 mod local_windows;
+mod memory;
 mod opts;
 #[cfg(all(windows, feature = "local"))]
 mod pipe;
@@ -192,6 +193,7 @@ pub use local::{Descriptors, UnixConnection, UnixListener};
 pub use local::{LocalConnection, LocalListener};
 #[cfg(all(windows, feature = "local"))]
 pub use local_windows::{UnixConnection, UnixListener};
+pub use memory::release_free_memory;
 pub use opts::{Keepalive, Linger, ListenOptions, LocalOptions, SocketOptions, TcpOptions};
 #[cfg(all(windows, feature = "local"))]
 pub use pipe::{PipeConnection, PipeListener, PipeOptions, PipeSecurity};

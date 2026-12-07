@@ -65,6 +65,7 @@ Linked from the C library that `std` already links. All declared `extern "C"`.
 | `pidfd_open` (through `syscall`) | `LISTEN_PIDFDID` check (systemd 259+) | `pidfd_open(2)` | 0.4 |
 | `splice`, `pipe2` | `recv_file`: socket to pipe to file (`SPLICE_F_MOVE`; the pipe with `O_CLOEXEC`) | `splice(2)`, `pipe2(2)` | 0.7 |
 | `pthread_sigmask`, `sigpending`, `sigtimedwait` | no SIGPIPE from `sendfile`, which takes no `MSG_NOSIGNAL`: SIGPIPE is blocked on the calling thread for the call, and one the call raised is taken (zero timeout) before it is unblocked | `pthread_sigmask(3)`, `sigpending(2)`, `sigtimedwait(2)` | 0.8 |
+| `malloc_trim` | `release_free_memory` (glibc only, declared for `target_env = "gnu"`; musl has no such call) | `malloc_trim(3)` | 0.8.8 |
 | `syscall` | `pidfd_open` and the io_uring calls, which have no C library wrappers in older glibc and musl | `syscall(2)` | 0.4 |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` (through `syscall`), `mmap`, `munmap` | io_uring driver (P3) | `io_uring_setup(2)`, `io_uring_enter(2)`, `io_uring_register(2)`, `mmap(2)` | after 1.0 |
 
@@ -256,3 +257,7 @@ On Unix: `pthread_sigmask`, `sigpending`, and `sigtimedwait` with `sigset_t`, `S
 ## 0.8.0 as built (Windows)
 
 Added: `SIO_UDP_NETRESET` (`0x9800000F`), switched off on every UDP socket as `SIO_UDP_CONNRESET` is, and `WSAENETRESET` (10052), which a UDP receive still reporting a "time exceeded" message gives and which the socket counts as an ICMP report. Removed: the list of adopted socket values in `socket_from_shared`; the inherit flag, read and cleared under one lock, is the claim. The Windows checks now cover every function `sys/windows.rs` and `sys/pipe.rs` declare: each declaration and its `windows-sys` counterpart are cast to an `extern "system"` function pointer and compared argument by argument as the calling convention sees them (an integer of a size and signedness, or a pointer), since the pointer types of the two differ only in what they point to (rule 3 is written for `libc`, where the types match). Also checked now: `AF_UNIX`, `TCP_MAXRT`, `TCP_FASTOPEN`, `WSAEINTR`, `SIO_AF_UNIX_GETPEERPID`, `FROM_PROTOCOL_INFO`, `BCRYPT_USE_SYSTEM_PREFERRED_RNG`, `SE_KERNEL_OBJECT`, `SDDL_REVISION_1`, `INFINITE`, the length of `sun_path`, and the field offsets of `OVERLAPPED`, `WSAPROTOCOL_INFOW`, `GROUP_AFFINITY`, and `SECURITY_ATTRIBUTES`. The dev-dependency gains the `windows-sys` features those declarations live under (`Win32_Security_Authorization`, `Win32_Security_Cryptography`, `Win32_System_Performance`, `Win32_System_SystemInformation`). Not covered here: the declarations of `sys/iocp.rs`.
+
+## 0.8.8 as built
+
+Added on Linux with glibc: `malloc_trim` (D-243), with its signature checked against `libc` (rule 3). Not declared on musl, which has no such call, nor on macOS, FreeBSD, or Windows, where `release_free_memory` returns `false` without a call.

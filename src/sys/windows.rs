@@ -1904,6 +1904,12 @@ pub(crate) fn descriptor_limit() -> Option<u64> {
     None
 }
 
+/// No-op on Windows: the process heap decommits large free blocks on its own,
+/// and net-io declares no heap call for a forced trim.
+pub(crate) fn release_free_memory() -> bool {
+    false
+}
+
 /// A wake-up channel: a loopback UDP socket connected to itself, and an event for
 /// the waits that cannot take a socket (named pipes).
 #[derive(Debug)]
