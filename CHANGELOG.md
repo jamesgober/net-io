@@ -11,6 +11,23 @@
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-09
+
+Wakes on Windows that hold no port. No API change.
+
+### Fixed
+
+- Windows: a server could fail to start with `DriverSetup { source: WSAENOBUFS }`
+  when the process had just made thousands of short loopback connections.
+  Every wake channel held a loopback UDP port: 257 for a default blocking
+  server. A wake is now an AF_UNIX connection from the process to itself, which
+  holds no port; the UDP pair is the fallback where AF_UNIX fails (before
+  Windows 10 1803).
+- The reactor no longer builds a wake for each worker, which it never used; a
+  listener its workers accept on keeps one wake instead of one per worker.
+- A listener's wake that fails to build is reported with the driver that runs
+  it, not always the blocking pool.
+
 ## [0.8.8] - 2026-12-07
 
 Returning the allocator's free memory. Additive: every 0.8 program builds
@@ -865,7 +882,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.8...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.9...HEAD
+[0.8.9]: https://github.com/jamesgober/net-io/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/jamesgober/net-io/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/jamesgober/net-io/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/jamesgober/net-io/compare/v0.8.5...v0.8.6

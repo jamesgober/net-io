@@ -2810,6 +2810,11 @@ impl Wake {
         })
     }
 
+    /// `n` wakes (a socket pair each; Windows makes them together).
+    pub(crate) fn many(n: usize) -> io::Result<Vec<Wake>> {
+        (0..n).map(|_| Wake::new()).collect()
+    }
+
     /// Also unpark this thread on every wake (a worker parked without a socket).
     pub(crate) fn bind_thread(&self, thread: std::thread::Thread) {
         let _ = self.thread.set(thread);

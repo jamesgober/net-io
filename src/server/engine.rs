@@ -236,7 +236,8 @@ impl WorkerStats {
 #[repr(align(128))]
 pub(crate) struct WorkerShared {
     slot: Arc<KillSlot>,
-    wake: Arc<Wake>,
+    /// The worker's wake, blocking driver only.
+    wake: Option<Arc<Wake>>,
     current: AtomicU64,
     /// The current connection's listener id (`NO_LISTENER` when none), for
     /// `remove_listener`'s drain. On the reactor: the listener being removed.
@@ -502,7 +503,9 @@ impl Shared {
             }
             return;
         }
-        self.workers[idx].wake.wake();
+        if let Some(w) = &self.workers[idx].wake {
+            w.wake();
+        }
     }
 
     /// Tells every reactor worker to run a command.
@@ -1633,16 +1636,16 @@ fn bind_listener(
             });
         }
     }
-    let wakes = (0..threads)
-        .map(|_| Wake::new().map(Arc::new))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| NetError::DriverSetup {
-            driver: DriverKind::Blocking,
-            source: e,
-        })?;
-    let wake = Wakes(wakes);
     let on_workers =
         per_worker && cfg!(feature = "reactor") && matches!(runtime, ListenerRuntime::Tcp(_));
+    // A wake per accept thread. A listener the reactor's workers accept on has no
+    // accept thread, and keeps one wake for its accept call (D-244).
+    let wakes =
+        Wake::many(if on_workers { 1 } else { threads }).map_err(|e| NetError::DriverSetup {
+            driver: driver.resolve(),
+            source: e,
+        })?;
+    let wake = Wakes(wakes.into_iter().map(Arc::new).collect());
     let conf = Arc::new(ListenerConf {
         id,
         limits: Arc::new(lim),
@@ -1955,17 +1958,20 @@ where
     } else {
         Some(Arc::new(cfg.sink))
     };
-    let mut worker_wakes = Vec::with_capacity(total);
-    for _ in 0..all_workers {
-        worker_wakes.push(
-            Wake::new()
-                .map(Arc::new)
-                .map_err(|e| NetError::DriverSetup {
-                    driver: DriverKind::Blocking,
-                    source: e,
-                })?,
-        );
-    }
+    // A blocking worker waits on its connection and its wake; a reactor worker
+    // is woken through its driver's waker and has no use for one (D-244).
+    let worker_wakes: Vec<Option<Arc<Wake>>> = if reactor {
+        (0..all_workers).map(|_| None).collect()
+    } else {
+        Wake::many(usize::from(all_workers))
+            .map_err(|e| NetError::DriverSetup {
+                driver: DriverKind::Blocking,
+                source: e,
+            })?
+            .into_iter()
+            .map(|w| Some(Arc::new(w)))
+            .collect()
+    };
     #[cfg(feature = "reactor")]
     let mut backends = Vec::with_capacity(total);
     #[cfg(feature = "reactor")]
@@ -3005,6 +3011,8 @@ pub trait Serve: Send + Sync + Sized + 'static {
 pub struct Worker<G: Gate> {
     shared: Arc<Shared>,
     idx: usize,
+    /// This worker's wake: what its connections' waits include.
+    wake: Arc<Wake>,
     gated: bool,
     gate: Arc<G>,
     gate_cell: Option<Box<GateCell<G>>>,
@@ -3023,11 +3031,17 @@ pub struct Worker<G: Gate> {
 fn worker_loop<W: Serve, G: Gate>(engine: &Arc<Engine<W, G>>, idx: usize) {
     let shared = engine.shared.clone();
     let ws = &shared.workers[idx];
-    ws.wake.bind_thread(std::thread::current());
-    ws.slot.set_wake(Some(ws.wake.clone()));
+    // Every blocking worker has a wake; only the reactor builds workers without
+    // one, and it never runs this loop.
+    let Some(wake) = ws.wake.clone() else {
+        return;
+    };
+    wake.bind_thread(std::thread::current());
+    ws.slot.set_wake(Some(wake.clone()));
     let mut w = Worker {
         shared: shared.clone(),
         idx,
+        wake,
         gated: engine.gated,
         gate: engine.gate.clone(),
         gate_cell: Some(Box::new(GateCell {
@@ -3252,7 +3266,7 @@ impl<G: Gate> Worker<G> {
             limits,
             self.clock.clone(),
             ws.slot.clone(),
-            WakeSource::Fixed(ws.wake.clone()),
+            WakeSource::Fixed(self.wake.clone()),
             Phase::Idle,
         );
         link.set_soft_closes(&shared.soft_closes);
@@ -3981,5 +3995,49 @@ fn park<G: Gate>(w: &mut Worker<G>, link: &mut Link, until: Option<Instant>) -> 
             return Parked::Timeout;
         }
         std::thread::park_timeout(deadline - now);
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use crate::{ListenerSpec, NetError, ServerBuilder, TcpConnection};
+
+    fn close(_: &mut TcpConnection) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    #[test]
+    fn test_blocking_workers_each_have_a_wake() {
+        let server = ServerBuilder::new()
+            .listener(ListenerSpec::tcp("127.0.0.1:0"))
+            .driver(crate::DriverKind::Blocking)
+            .workers(3)
+            .handler(close)
+            .build()
+            .unwrap();
+        assert!(server.shared.workers.iter().all(|w| w.wake.is_some()));
+    }
+
+    #[cfg(feature = "reactor")]
+    #[test]
+    fn test_reactor_workers_hold_no_wake() {
+        struct Closes;
+        impl crate::Session for Closes {
+            fn on_data(
+                &mut self,
+                _: &mut crate::SessionContext<'_>,
+                _: &mut crate::Input,
+            ) -> crate::Step {
+                crate::Step::Close
+            }
+        }
+        let server = ServerBuilder::new()
+            .listener(ListenerSpec::tcp("127.0.0.1:0"))
+            .driver(crate::DriverKind::Reactor)
+            .workers(3)
+            .sessions(|_: &crate::ConnectionInfo| Closes)
+            .build()
+            .unwrap();
+        assert!(server.shared.workers.iter().all(|w| w.wake.is_none()));
     }
 }

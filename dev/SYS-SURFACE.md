@@ -261,3 +261,7 @@ Added: `SIO_UDP_NETRESET` (`0x9800000F`), switched off on every UDP socket as `S
 ## 0.8.8 as built
 
 Added on Linux with glibc: `malloc_trim` (D-243), with its signature checked against `libc` (rule 3). Not declared on musl, which has no such call, nor on macOS, FreeBSD, or Windows, where `release_free_memory` returns `false` without a call.
+
+## 0.8.9 as built (Windows)
+
+No new declarations. The AF_UNIX calls (`WSASocketW` with `AF_UNIX`, `bind`, `listen`, `connect`, `accept`, and `WSAIoctl` with `SIO_AF_UNIX_GETPEERPID`) are now built in every feature mode, not only with `local`: a wake channel is an AF_UNIX connection from the process to itself (D-244).
