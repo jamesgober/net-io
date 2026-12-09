@@ -11,7 +11,7 @@
 //! timed out is documented as being in an indeterminate state (decision D-052).
 
 use std::ffi::c_void;
-use std::io::{self, IoSlice};
+use std::io::{self, IoSlice, Read, Write};
 use std::mem::size_of;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::{
@@ -85,7 +85,6 @@ pub(crate) fn classify_addr_error(e: &io::Error) -> super::AddrFailure {
 }
 
 pub(super) mod c {
-    #[cfg(feature = "local")]
     pub const AF_UNIX: i32 = 1;
     pub const AF_INET: i32 = 2;
     pub const AF_INET6: i32 = 23;
@@ -271,7 +270,6 @@ unsafe extern "system" {
     fn bind(s: Socket, name: *const c_void, len: i32) -> i32;
     fn listen(s: Socket, backlog: i32) -> i32;
     fn connect(s: Socket, name: *const c_void, len: i32) -> i32;
-    #[cfg(feature = "local")]
     #[link_name = "accept"]
     fn accept_raw(s: Socket, name: *mut c_void, len: *mut i32) -> Socket;
     fn setsockopt(s: Socket, level: i32, name: i32, value: *const u8, len: i32) -> i32;
@@ -298,7 +296,6 @@ unsafe extern "system" {
         overlapped: *mut c_void,
         completion: *mut c_void,
     ) -> i32;
-    #[cfg(any(feature = "udp", feature = "local"))]
     fn WSAIoctl(
         s: Socket,
         code: u32,
@@ -964,14 +961,11 @@ pub(crate) fn send_vectored(stream: &super::Stream, bufs: &[IoSlice<'_>]) -> io:
 }
 
 /// The longest AF_UNIX path, terminator included.
-#[cfg(feature = "local")]
 pub(crate) const UNIX_PATH_MAX: usize = 108;
 
-#[cfg(feature = "local")]
 const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
 
 /// A `sockaddr_un`, and its length.
-#[cfg(feature = "local")]
 fn unix_addr(path: &[u8]) -> io::Result<([u8; 2 + UNIX_PATH_MAX], i32)> {
     if path.is_empty() || path.len() >= UNIX_PATH_MAX || path.contains(&0) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -983,7 +977,6 @@ fn unix_addr(path: &[u8]) -> io::Result<([u8; 2 + UNIX_PATH_MAX], i32)> {
 }
 
 /// A new AF_UNIX stream socket.
-#[cfg(feature = "local")]
 pub(crate) fn unix_socket() -> io::Result<OwnedSocket> {
     startup();
     // SAFETY: a null protocol-info pointer creates a socket from the plain integers.
@@ -1005,7 +998,6 @@ pub(crate) fn unix_socket() -> io::Result<OwnedSocket> {
 }
 
 /// Binds and listens; the path names a new socket file.
-#[cfg(feature = "local")]
 pub(crate) fn unix_bind(sock: Sock<'_>, path: &[u8], backlog: u32) -> io::Result<()> {
     let (addr, len) = unix_addr(path)?;
     // SAFETY: `addr` holds a valid SOCKADDR_UN of `len` bytes and lives for the call.
@@ -1016,7 +1008,6 @@ pub(crate) fn unix_bind(sock: Sock<'_>, path: &[u8], backlog: u32) -> io::Result
 }
 
 /// Connects to the socket at `path`.
-#[cfg(feature = "local")]
 pub(crate) fn unix_connect(sock: Sock<'_>, path: &[u8]) -> io::Result<()> {
     let (addr, len) = unix_addr(path)?;
     // SAFETY: as in `unix_bind`.
@@ -1105,7 +1096,6 @@ pub(crate) fn is_unix_socket_file(path: &std::path::Path) -> io::Result<bool> {
 }
 
 /// The process at the other end of an AF_UNIX connection.
-#[cfg(feature = "local")]
 pub(crate) fn unix_peer_pid(sock: Sock<'_>) -> io::Result<u32> {
     let (mut pid, mut returned) = (0u32, 0u32);
     // SAFETY: `pid` is writable for the stated length; no overlapped operation.
@@ -1291,7 +1281,7 @@ pub(crate) fn wait(
             revents: 0,
         },
         WsaPollFd {
-            fd: wake.map_or(c::INVALID_SOCKET, |w| w.socket.as_raw_socket() as Socket),
+            fd: wake.map_or(c::INVALID_SOCKET, |w| w.channel.polled()),
             events: c::POLLRDNORM,
             revents: 0,
         },
@@ -1321,7 +1311,7 @@ pub(crate) fn wait(
 /// Waits on the wake channel alone (or until `timeout`). `true` when woken.
 pub(crate) fn wait_wake(wake: &Wake, timeout: Option<Duration>) -> io::Result<bool> {
     let mut fds = [WsaPollFd {
-        fd: wake.socket.as_raw_socket() as Socket,
+        fd: wake.channel.polled(),
         events: c::POLLRDNORM,
         revents: 0,
     }];
@@ -1910,31 +1900,170 @@ pub(crate) fn release_free_memory() -> bool {
     false
 }
 
-/// A wake-up channel: a loopback UDP socket connected to itself, and an event for
-/// the waits that cannot take a socket (named pipes).
+/// A wake-up channel: a socket a wait can include, and an event for the waits
+/// that cannot take a socket (named pipes).
+///
+/// The socket is an AF_UNIX connection to this process itself, which holds no
+/// port: a server's wakes (one per blocking worker and accept thread) once took
+/// a loopback UDP port each, and a process that had just made thousands of short
+/// loopback connections could fail to get one (`WSAENOBUFS`, D-244). The UDP
+/// pair stays as the fallback where AF_UNIX is missing (Windows before 1803) or
+/// the temporary folder's path is too long for a socket address.
 #[derive(Debug)]
 pub(crate) struct Wake {
-    socket: UdpSocket,
+    channel: Channel,
     event: OwnedHandle,
     thread: std::sync::OnceLock<std::thread::Thread>,
 }
 
+#[derive(Debug)]
+enum Channel {
+    /// The two ends of an AF_UNIX connection: a wake writes to `tx`, a wait
+    /// includes `rx`. Both are non-blocking.
+    Unix { rx: TcpStream, tx: TcpStream },
+    /// A loopback UDP socket connected to itself, non-blocking.
+    Udp(UdpSocket),
+}
+
+impl Channel {
+    /// `n` channels: AF_UNIX connections made through one listening socket, or
+    /// UDP pairs if that fails.
+    fn many(n: usize) -> io::Result<Vec<Channel>> {
+        match unix_pairs(n) {
+            Ok(pairs) => Ok(pairs
+                .into_iter()
+                .map(|(rx, tx)| Channel::Unix { rx, tx })
+                .collect()),
+            Err(_) => (0..n)
+                .map(|_| {
+                    let socket = UdpSocket::bind("127.0.0.1:0")?;
+                    socket.connect(socket.local_addr()?)?;
+                    socket.set_nonblocking(true)?;
+                    Ok(Channel::Udp(socket))
+                })
+                .collect(),
+        }
+    }
+
+    /// The socket a wait includes.
+    fn polled(&self) -> Socket {
+        match self {
+            Channel::Unix { rx, .. } => rx.as_raw_socket() as Socket,
+            Channel::Udp(s) => s.as_raw_socket() as Socket,
+        }
+    }
+
+    fn send(&self) {
+        match self {
+            // A full buffer means a wake is already pending.
+            Channel::Unix { tx, .. } => {
+                let mut tx: &TcpStream = tx;
+                let _ = tx.write(&[1]);
+            }
+            Channel::Udp(s) => {
+                let _ = s.send(&[1]);
+            }
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        match self {
+            Channel::Unix { rx, .. } => {
+                let mut rx: &TcpStream = rx;
+                while matches!(rx.read(&mut buf), Ok(n) if n > 0) {}
+            }
+            Channel::Udp(s) => while s.recv(&mut buf).is_ok() {},
+        }
+    }
+}
+
+/// `n` AF_UNIX connections from this process to itself, each `(rx, tx)` and
+/// non-blocking, made through one listening socket whose file lives in the
+/// temporary folder only until the last is accepted (one file for a whole
+/// server's wakes: creating and deleting it is most of the cost). Each accepted
+/// end must report this process as its peer, so a connection another process
+/// slipped in is closed and never used.
+fn unix_pairs(n: usize) -> io::Result<Vec<(TcpStream, TcpStream)>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!(
+        "net-io-wake-{pid}-{}.sock",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let bytes = path
+        .to_str()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .as_bytes();
+    let listener = unix_socket()?;
+    unix_bind(listener.as_socket(), bytes, 8)?;
+    let pairs = (0..n)
+        .map(|_| {
+            let tx = unix_socket()?;
+            unix_connect(tx.as_socket(), bytes)?;
+            // Our connection is queued, so each accept returns at once; at most
+            // the backlog's worth of others can come before it.
+            for _ in 0..16 {
+                // SAFETY: `listener` is open; no address is asked for.
+                let s = unsafe {
+                    accept_raw(
+                        raw(listener.as_socket()),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if s == c::INVALID_SOCKET {
+                    return Err(last_error());
+                }
+                // SAFETY: `s` was just accepted, is open, and is owned by no one else.
+                let rx = unsafe { OwnedSocket::from_raw_socket(s as RawSocket) };
+                if unix_peer_pid(rx.as_socket())? != pid || unix_peer_pid(tx.as_socket())? != pid {
+                    continue;
+                }
+                let (rx, tx) = (TcpStream::from(rx), TcpStream::from(tx));
+                rx.set_nonblocking(true)?;
+                tx.set_nonblocking(true)?;
+                return Ok((rx, tx));
+            }
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        })
+        .collect();
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+    pairs
+}
+
 impl Wake {
     pub(crate) fn new() -> io::Result<Wake> {
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.connect(socket.local_addr()?)?;
-        socket.set_nonblocking(true)?;
+        Wake::many(1)?
+            .pop()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::Other))
+    }
+
+    /// `n` wakes, made together: one listening socket for all of them.
+    pub(crate) fn many(n: usize) -> io::Result<Vec<Wake>> {
+        Channel::many(n)?.into_iter().map(Wake::with).collect()
+    }
+
+    fn with(channel: Channel) -> io::Result<Wake> {
         // SAFETY: no attributes, no name; an auto-reset event, not signaled.
         let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
         Ok(Wake {
-            socket,
+            channel,
             // SAFETY: `raw` was just returned, is open, and has no other owner.
             event: unsafe { OwnedHandle::from_raw_handle(raw) },
             thread: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Whether the channel holds a port (the UDP fallback).
+    #[cfg(test)]
+    pub(crate) fn holds_port(&self) -> bool {
+        matches!(self.channel, Channel::Udp(_))
     }
 
     /// Also unpark this thread on every wake (a worker parked without a socket).
@@ -1944,7 +2073,7 @@ impl Wake {
 
     /// Ends the current or next wait that includes this channel. Never blocks.
     pub(crate) fn wake(&self) {
-        let _ = self.socket.send(&[1]);
+        self.channel.send();
         // SAFETY: the event is open while `self` lives.
         let _ = unsafe { SetEvent(self.event.as_raw_handle()) };
         if let Some(t) = self.thread.get() {
@@ -1953,8 +2082,7 @@ impl Wake {
     }
 
     fn drain(&self) {
-        let mut buf = [0u8; 64];
-        while self.socket.recv(&mut buf).is_ok() {}
+        self.channel.drain();
     }
 
     /// The event a wait on a pipe includes.
@@ -2514,6 +2642,39 @@ mod layout {
                 assert_eq!(ours, theirs);
             }
         }
+    }
+
+    #[test]
+    fn test_wake_holds_no_port_and_leaves_no_file() {
+        let prefix = format!("net-io-wake-{}-", std::process::id());
+        let wakes: Vec<Wake> = (0..8).map(|_| Wake::new().unwrap()).collect();
+        // AF_UNIX is in every Windows this runs on (1803 and later).
+        assert!(wakes.iter().all(|w| !w.holds_port()));
+        for w in &wakes {
+            w.wake();
+            w.wake();
+            assert!(wait_wake(w, Some(Duration::from_secs(5))).unwrap());
+            // Both wakes were consumed by the one wait.
+            assert!(!wait_wake(w, Some(Duration::ZERO)).unwrap());
+        }
+        // Made together through one listening socket, each is still its own
+        // channel: waking one wakes no other.
+        let batch = Wake::many(8).unwrap();
+        assert!(batch.iter().all(|w| !w.holds_port()));
+        batch[3].wake();
+        for (i, w) in batch.iter().enumerate() {
+            let woken = wait_wake(
+                w,
+                Some(Duration::from_millis(if i == 3 { 5_000 } else { 0 })),
+            );
+            assert_eq!(woken.unwrap(), i == 3, "wake {i}");
+        }
+        let left = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count();
+        assert_eq!(left, 0, "a wake left its socket file behind");
     }
 
     #[test]
