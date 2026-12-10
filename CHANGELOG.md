@@ -11,6 +11,18 @@
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-10
+
+A failed build gives back the sockets it was given. Additive: every 0.8
+program builds unchanged.
+
+### Added
+
+- `ServerBuilder::build_or_give_back` and `BuildFailed`: a build that fails
+  gives back the sockets given with `ListenerSpec::adopt`, still open and
+  listening, so a restart that fails can try again with the sockets systemd or
+  the old server passed down. `build` is unchanged.
+
 ## [0.8.10] - 2026-12-09
 
 Two fixes for TLS on the reactor. No API change.
@@ -899,7 +911,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.10...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.11...HEAD
+[0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/jamesgober/net-io/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/jamesgober/net-io/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/jamesgober/net-io/compare/v0.8.7...v0.8.8

@@ -207,8 +207,8 @@ pub use retry::Backoff;
 #[cfg(feature = "udp")]
 pub use server::UdpOnly;
 pub use server::{
-    AdoptSpec, BlockingHandler, DoorState, DrainReport, ListenerSpec, NoGate, NoWork, Placement,
-    Server, ServerBuilder, ServerHandle, Sessions, Stats, Workload,
+    AdoptSpec, BlockingHandler, BuildFailed, DoorState, DrainReport, ListenerSpec, NoGate, NoWork,
+    Placement, Server, ServerBuilder, ServerHandle, Sessions, Stats, Workload,
 };
 pub use session::{
     Input, Output, OutputFull, Phase, Session, SessionContext, SessionFactory, Step, SwapError,

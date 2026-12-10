@@ -1629,7 +1629,14 @@ impl<W, G, S, T> ServerBuilder<W, G, S, T> {
     pub fn clock<K: Clock>(self, clock: Arc<K>) -> Self;                 // tests
     pub fn build(self) -> Result<Server, NetError>
         where W: Workload, G: Gate, S: EventSink, T: TlsAcceptor;
+    pub fn build_or_give_back(self) -> Result<Server, BuildFailed>   // 0.8.11
+        where W: Workload, G: Gate, S: EventSink, T: TlsAcceptor;
 }
+
+#[non_exhaustive]
+pub struct BuildFailed { pub error: NetError, pub adopted: Vec<ListenerHandle> } // 0.8.11
+impl std::error::Error for BuildFailed {}   // Display is the error's; source() is the error
+impl From<BuildFailed> for NetError {}      // the error alone; the sockets close
 
 pub struct NoWork;                                            // the unset work: `build` does not exist for it
 pub struct NoGate;   impl Gate for NoGate { type Ticket = (); } // the default gate: admits everything (0.8.0)
@@ -1643,6 +1650,7 @@ A builder without `sessions`/`handler`/`udp_sessions` has no `build` method: for
 | Item | Behaviour | Errors | Grade | Tier | Version |
 |---|---|---|---|---|---|
 | `new`, `listener`, `limits`, `sessions`, `handler`, `gate`, `events`, `build` | as above | `InvalidConfig` (`field` names the method), bind errors, `DriverSetup` | P0 | 2 | `0.3.0` |
+| `build_or_give_back`, `BuildFailed` | as `build`, but a failure gives back every socket given with `ListenerSpec::adopt`, still open and listening, in the order of their listeners, so a restart that fails can retry with them or hand them back. Each is duplicated before the build starts; on success the duplicates close. A socket given back may have been set non-blocking during the attempt (D-246) | as `build`, with the sockets; `Os` (op `dup`) when a duplicate cannot be made, before anything starts, and then the originals come back | 1 system call per adopted listener | P1 | 2 | `0.8.11` |
 | `driver` | `Auto` = the reactor where built and available, else blocking; an explicit kind that cannot start is an error | `DriverSetup` | P0 | 2 | `0.3.0` (reactor `0.5.0`) |
 | `workers` | | `InvalidConfig` (0, or above 4,096) | P0 | 2 | `0.3.0` |
 | `tls` | | | P0 | 2 | `0.4.0` |
