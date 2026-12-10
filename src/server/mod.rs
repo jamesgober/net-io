@@ -776,6 +776,65 @@ where
     /// `InvalidConfig` (`field` names the method), bind errors, `Unsupported` for a
     /// driver this version does not have.
     pub fn build(self) -> Result<Server, NetError> {
+        self.build_inner()
+    }
+
+    /// As [`ServerBuilder::build`], but a failure gives back the sockets given
+    /// with [`ListenerSpec::adopt`], still open and listening, in the order of
+    /// their listeners, so a restart that fails can retry with them or hand them
+    /// back. Each is duplicated before the build starts; on success the
+    /// duplicates are closed and the server holds the sockets as with `build`.
+    /// A socket given back may have been set non-blocking during the attempt.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildFailed`]: what `build` would return, with the adopted sockets. A
+    /// duplicate that cannot be made fails the build before anything starts
+    /// (`Os`), and the sockets given back are then the originals.
+    ///
+    /// ```no_run
+    /// use net_io::{ListenerSpec, ServerBuilder};
+    /// let mut builder = ServerBuilder::new();
+    /// for inherited in net_io::systemd()? {
+    ///     builder = builder.listener(ListenerSpec::adopt(inherited.handle));
+    /// }
+    /// match builder.handler(|_conn| Ok(())).build_or_give_back() {
+    ///     Ok(server) => server.open_door()?,
+    ///     Err(failed) => {
+    ///         // `failed.adopted` holds every inherited socket, still listening.
+    ///         return Err(failed.error.into());
+    ///     }
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn build_or_give_back(mut self) -> Result<Server, BuildFailed> {
+        let mut copies = Vec::new();
+        for spec in &self.listeners {
+            let Some(handle) = spec.adopt.as_ref() else {
+                continue;
+            };
+            match handle.duplicate() {
+                Ok(copy) => copies.push(copy),
+                Err(e) => {
+                    let adopted = self
+                        .listeners
+                        .iter_mut()
+                        .filter_map(|s| s.adopt.take())
+                        .collect();
+                    return Err(BuildFailed {
+                        error: NetError::from_os("dup", e),
+                        adopted,
+                    });
+                }
+            }
+        }
+        self.build_inner().map_err(|error| BuildFailed {
+            error,
+            adopted: copies,
+        })
+    }
+
+    fn build_inner(self) -> Result<Server, NetError> {
         // A handler holds its worker for the whole connection (blocking pool only).
         let requested = match self.driver {
             DriverKind::Auto if <W as engine::Serve>::BLOCKING_ONLY => DriverKind::Blocking,
@@ -889,6 +948,49 @@ where
             #[cfg(feature = "udp")]
             udp: self.udp,
         })
+    }
+}
+
+/// A failed [`ServerBuilder::build_or_give_back`]: the error, and every socket
+/// given with [`ListenerSpec::adopt`], still open and listening, in the order of
+/// their listeners.
+///
+/// ```
+/// use net_io::{BuildFailed, ListenerSpec, NetError, ServerBuilder};
+/// let failed: BuildFailed = ServerBuilder::new()
+///     .listener(ListenerSpec::tcp("127.0.0.1:0"))
+///     .workers(0)
+///     .handler(|_conn| Ok(()))
+///     .build_or_give_back()
+///     .expect_err("no workers");
+/// assert!(matches!(failed.error, NetError::InvalidConfig { field: "workers", .. }));
+/// assert!(failed.adopted.is_empty());
+/// ```
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct BuildFailed {
+    /// What `build` returned.
+    pub error: NetError,
+    /// The adopted sockets, given back.
+    pub adopted: Vec<ListenerHandle>,
+}
+
+impl fmt::Display for BuildFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for BuildFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<BuildFailed> for NetError {
+    /// The error alone; the adopted sockets close.
+    fn from(failed: BuildFailed) -> NetError {
+        failed.error
     }
 }
 

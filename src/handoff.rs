@@ -145,6 +145,17 @@ impl ListenerHandle {
         self.sock
     }
 
+    /// A second handle to the same socket (`dup`; `WSADuplicateSocket` on
+    /// Windows), with the same facts.
+    pub(crate) fn duplicate(&self) -> std::io::Result<ListenerHandle> {
+        Ok(ListenerHandle::new(
+            self.kind,
+            self.name.clone(),
+            self.local.clone(),
+            self.sock.try_clone()?,
+        ))
+    }
+
     /// TCP or Unix.
     #[must_use]
     pub fn kind(&self) -> Transport {

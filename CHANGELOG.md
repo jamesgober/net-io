@@ -11,6 +11,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ServerBuilder::build_or_give_back` and `BuildFailed`: a build that fails
+  gives back the sockets given with `ListenerSpec::adopt`, still open and
+  listening, so a restart that fails can try again with the sockets systemd or
+  the old server passed down. `build` is unchanged.
+
 ## [0.8.9] - 2026-12-09
 
 Wakes on Windows that hold no port. No API change.
