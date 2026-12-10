@@ -11,12 +11,34 @@
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-10
+
+A failed build gives back the sockets it was given. Additive: every 0.8
+program builds unchanged.
+
 ### Added
 
 - `ServerBuilder::build_or_give_back` and `BuildFailed`: a build that fails
   gives back the sockets given with `ListenerSpec::adopt`, still open and
   listening, so a restart that fails can try again with the sockets systemd or
   the old server passed down. `build` is unchanged.
+
+## [0.8.10] - 2026-12-09
+
+Two fixes for TLS on the reactor. No API change.
+
+### Fixed
+
+- Reactor, TLS: a record that arrived while the connection's own records were
+  out with a send could close the connection as `TlsFailed`. An engine that
+  wants room for output before it reads a record found none, because the
+  records buffer was with the send. The record now waits for the send to
+  complete. Full-duplex traffic reached it: a server pushing while its client
+  kept sending.
+- Reactor: input that is already buffered (decrypted TLS records, or bytes read
+  past a PROXY header) is handed to the session in a loop. It took one level of
+  the worker's stack per record before, so a read that held thousands of small
+  records could run the stack out.
 
 ## [0.8.9] - 2026-12-09
 
@@ -889,7 +911,9 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.9...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.11...HEAD
+[0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11
+[0.8.10]: https://github.com/jamesgober/net-io/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/jamesgober/net-io/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/jamesgober/net-io/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/jamesgober/net-io/compare/v0.8.6...v0.8.7

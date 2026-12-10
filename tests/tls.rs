@@ -4,7 +4,8 @@
 //! `[length: u16][payload XOR 0x5A]`, with an empty record as `close_notify`. It
 //! exercises every path of the seam (handshake records, plaintext decrypted in
 //! place, records split across reads, `close_notify`, a refused hello) without a
-//! TLS dependency.
+//! TLS dependency. Like a real engine, it wants room in `output` before it reads a
+//! record (a record can call for a reply), so a step with no room is `OutputFull`.
 
 #![cfg(feature = "tls")]
 
@@ -18,10 +19,11 @@ use std::time::Duration;
 
 use common::{addr, client, eventually};
 use net_io::{
-    AdmitStage, Admitted, AllowAll, CloseReason, ConfigReason, ConnectionInfo, Denial, Event,
-    EventSink, Gate, GateTag, Input, Lane, Limits, ListenerSpec, NetError, Refusal, ServerBuilder,
-    Session, SessionContext, Step, TcpConnection, TlsAcceptor, TlsCloseKind, TlsError, TlsEvent,
-    TlsFailure, TlsInfo, TlsProgress, TlsSession, WriteCheck,
+    AdmitStage, Admitted, AllowAll, CloseReason, Completer, ConfigReason, ConnectionId,
+    ConnectionInfo, Denial, DriverKind, Event, EventSink, Gate, GateTag, Input, Lane, Limits,
+    ListenerSpec, NetError, Refusal, ServerBuilder, Session, SessionContext, Step, TcpConnection,
+    TlsAcceptor, TlsCloseKind, TlsError, TlsEvent, TlsFailure, TlsInfo, TlsProgress, TlsSession,
+    WriteCheck,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -81,6 +83,13 @@ impl TlsSession for ToySession {
                 })
             }
             _ => {
+                if output.is_empty() {
+                    return Ok(TlsProgress {
+                        consumed: 0,
+                        written: 0,
+                        event: TlsEvent::OutputFull,
+                    });
+                }
                 if input.len() < 2 {
                     return Ok(TlsProgress {
                         consumed: 0,
@@ -1299,4 +1308,158 @@ fn test_handshakes_holding_buffers_are_capped() {
     drop(second);
     drop(third);
     assert_eq!(server.stats().closed_for(refused), 6);
+}
+
+/// Counts plaintext bytes; a `!` asks for the count.
+struct Counter(usize);
+
+impl Session for Counter {
+    fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+        let bytes = input.bytes();
+        let asked = bytes.contains(&b'!');
+        self.0 += bytes.iter().filter(|&&b| b != b'!').count();
+        let n = bytes.len();
+        input.consume(n);
+        if asked {
+            let _ = cx.output().push(format!("n={}", self.0).as_bytes());
+            return Step::Write;
+        }
+        Step::Read
+    }
+}
+
+fn tls_sessions<S: Session>(
+    driver: DriverKind,
+    rec: &Recorder,
+    make: impl Fn() -> S + Send + Sync + 'static,
+) -> net_io::Server {
+    let server = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0").tls(true))
+        .driver(driver)
+        .workers(1)
+        .tls(Toy)
+        .sessions(move |_: &ConnectionInfo| make())
+        .gate(AllowAll)
+        .events(rec.clone())
+        .build()
+        .expect("build");
+    server.open_door().expect("open");
+    server
+}
+
+/// Thousands of one-byte records in one read reach the session one by one with
+/// the worker's stack staying flat. The reactor handed each record over a stack
+/// level deeper than the last.
+#[test]
+fn test_many_small_records_in_one_read() {
+    const RECORDS: usize = 20_000;
+    for driver in [DriverKind::Blocking, DriverKind::Reactor] {
+        let rec = Recorder::default();
+        let server = tls_sessions(driver, &rec, || Counter(0));
+        let mut c = ToyClient::connect(&server);
+        let mut wire = Vec::with_capacity(RECORDS * 3 + 3);
+        for _ in 0..=RECORDS {
+            wire.extend_from_slice(&[0, 1, b'a' ^ MASK]);
+        }
+        let last = wire.len() - 1;
+        wire[last] = b'!' ^ MASK;
+        c.0.write_all(&wire).expect("records");
+        let want = format!("n={RECORDS}");
+        assert_eq!(
+            c.recv_exact(want.len()),
+            want.as_bytes(),
+            "{driver:?}: {:?}",
+            rec.0.lock().map(|v| v.clone())
+        );
+        drop(c);
+        assert_eq!(rec.wait_close(), CloseReason::PeerClosed, "{driver:?}");
+    }
+}
+
+/// Pushes `PUSH` bytes after a wake, then reads; `ping` gets `pong`.
+struct Pusher {
+    tx: Option<std::sync::mpsc::Sender<(Completer, ConnectionId)>>,
+    left: usize,
+}
+
+const PUSH: usize = 8 << 20;
+const PIECE: usize = 32 * 1024;
+
+impl Pusher {
+    fn more(&mut self, cx: &mut SessionContext<'_>) -> Step {
+        if self.left == 0 {
+            return Step::Read;
+        }
+        let piece = vec![b'p'; self.left.min(PIECE)];
+        self.left -= cx.output().push_partial(&piece);
+        Step::Write
+    }
+}
+
+impl Session for Pusher {
+    fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+        if input.bytes().starts_with(b"go") {
+            input.consume(2);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send((cx.completer(), cx.info().id));
+            }
+            return Step::Read;
+        }
+        if input.bytes().starts_with(b"ping") {
+            input.consume(4);
+            let _ = cx.output().push(b"pong");
+            return Step::Write;
+        }
+        Step::Read
+    }
+
+    fn on_wake(&mut self, cx: &mut SessionContext<'_>, _token: u32, _value: u64) -> Step {
+        self.left = PUSH;
+        self.more(cx)
+    }
+
+    fn on_writable(&mut self, cx: &mut SessionContext<'_>) -> Step {
+        self.more(cx)
+    }
+}
+
+/// A record that arrives while the server's records are out with a send waits for
+/// that send, then reaches the session. The reactor stepped the engine with no
+/// room for output in that window, and a full-duplex connection closed as
+/// `TlsFailed`.
+#[test]
+fn test_a_record_that_arrives_during_a_push_waits_for_it() {
+    for driver in [DriverKind::Blocking, DriverKind::Reactor] {
+        let rec = Recorder::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let server = tls_sessions(driver, &rec, move || Pusher {
+            tx: tx.lock().ok().map(|t| t.clone()),
+            left: 0,
+        });
+        let mut c = ToyClient::connect(&server);
+        // `go`, then the first byte of the next record: the server reads on
+        // (a receive is out) while it pushes.
+        let ping = [0, 4, b'p' ^ MASK, b'i' ^ MASK, b'n' ^ MASK, b'g' ^ MASK];
+        let mut first = vec![0, 2, b'g' ^ MASK, b'o' ^ MASK];
+        first.push(ping[0]);
+        c.0.write_all(&first).expect("go");
+        let (completer, id) = rx.recv_timeout(WAIT).expect("go reached the session");
+        completer.post(id, 1, 0).expect("post");
+        // The push fills the socket buffers while this client reads nothing, so
+        // the server's records stay out with a send when the rest arrives.
+        std::thread::sleep(Duration::from_millis(300));
+        c.0.write_all(&ping[1..]).expect("ping");
+        std::thread::sleep(Duration::from_millis(100));
+        let pushed = c.recv_exact(PUSH);
+        assert!(pushed.iter().all(|&b| b == b'p'), "{driver:?}");
+        assert_eq!(
+            c.recv_exact(4),
+            b"pong",
+            "{driver:?}: {:?}",
+            rec.0.lock().map(|v| v.clone())
+        );
+        drop(c);
+        assert_eq!(rec.wait_close(), CloseReason::PeerClosed, "{driver:?}");
+    }
 }
