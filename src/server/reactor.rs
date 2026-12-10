@@ -193,6 +193,21 @@ struct Conn<S> {
     /// and the total lowered, exactly once: when the handshake ends or the
     /// connection does.
     handshake_held: u32,
+    /// The session is being handed input or the peer's close further up this
+    /// worker's stack (`hand_off`).
+    handing: bool,
+    /// A hand-off asked for while one was running: the running one does it next,
+    /// in its loop, instead of the stack growing a level per record.
+    queued: Option<Handoff>,
+}
+
+/// What `Reactor::hand_off` gives the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handoff {
+    /// New bytes in the input.
+    Data,
+    /// The peer ended its side.
+    PeerClosed,
 }
 
 struct Slot<S> {
@@ -732,6 +747,8 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             wait: Wait::Handshake,
             recv: Recv::None,
             sending: Sending::None,
+            handing: false,
+            queued: None,
             timer: None,
             readable: false,
             closing: None,
@@ -1172,6 +1189,13 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     }
                     return;
                 }
+                TlsNext::OutputBusy => {
+                    // The records buffer is out with a send: the ciphertext waits in
+                    // `cin` and the machine turns again when the send completes
+                    // (`on_send`) or the session next reads. A full-duplex stream
+                    // closed here as `TlsFailed` before.
+                    return;
+                }
             }
         }
     }
@@ -1587,20 +1611,52 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     }
 
     fn input_arrived(&mut self, index: u32) {
-        let Some(c) = self.conn(index) else { return };
-        if let Some(input) = c.input.as_mut() {
-            input.changed = false;
-        }
-        match self.call_on_data(index) {
-            Some(step) => self.run(index, step),
-            None => self.close(index, CloseReason::SessionPanicked),
-        }
+        self.hand_off(index, Handoff::Data);
     }
 
     fn peer_closed(&mut self, index: u32) {
-        match self.call(index, |s, cx| s.on_peer_closed(cx)) {
-            Some(step) => self.run(index, step),
-            None => self.close(index, CloseReason::SessionPanicked),
+        self.hand_off(index, Handoff::PeerClosed);
+    }
+
+    /// Gives the session its input or the peer's close, then runs the step it
+    /// returns. A step that reads again can lead straight back here: under TLS
+    /// when the next record is already decrypted, with read-ahead when more of it
+    /// waits. That nested hand-off is queued and done by the loop below, so the
+    /// stack stays one level deep however many records one read brings (before,
+    /// each record took another level of the worker's stack).
+    fn hand_off(&mut self, index: u32, mut what: Handoff) {
+        let Some(c) = self.conn(index) else { return };
+        if c.handing {
+            c.queued = Some(what);
+            return;
+        }
+        c.handing = true;
+        let token = c.token;
+        loop {
+            let step = match what {
+                Handoff::Data => {
+                    if let Some(input) = self.conn(index).and_then(|c| c.input.as_mut()) {
+                        input.changed = false;
+                    }
+                    self.call_on_data(index)
+                }
+                Handoff::PeerClosed => self.call(index, |s, cx| s.on_peer_closed(cx)),
+            };
+            match step {
+                Some(step) => self.run(index, step),
+                None => self.close(index, CloseReason::SessionPanicked),
+            }
+            let Some(c) = self.conn(index) else { return };
+            if c.token != token {
+                return;
+            }
+            match c.queued.take() {
+                Some(next) if c.closing.is_none() => what = next,
+                _ => {
+                    c.handing = false;
+                    return;
+                }
+            }
         }
     }
 
@@ -1958,6 +2014,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             return self.submit_send(index, token, chunks);
         }
         let sending = std::mem::replace(&mut c.sending, Sending::None);
+        let sealed = matches!(sending, Sending::Sealed { .. });
         let wait = c.wait;
         let chunks = done.chunks;
         let closing = c.closing.is_some();
@@ -2118,6 +2175,11 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
         if closing {
             return self.settle(index);
+        }
+        if sealed && wait == Wait::Read {
+            // The session read again while the records were out (a timeout's step,
+            // say): ciphertext that arrived meanwhile waited for this buffer.
+            return self.tls_turn(index);
         }
         self.flush_and_continue(index, wait);
     }

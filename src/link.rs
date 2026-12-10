@@ -330,6 +330,9 @@ pub(crate) enum TlsNext {
     Handshaken,
     /// The stream ended.
     Eof,
+    /// The engine needs room for records while `cout` is out with a send (the
+    /// reactor lends it): it turns again once the buffer is back.
+    OutputBusy,
 }
 
 /// The engine's event, without the borrow of the input.
@@ -685,6 +688,10 @@ impl Link {
                         return Ok(p);
                     }
                 }
+                // The blocking driver never lends `cout`.
+                TlsNext::OutputBusy => {
+                    return Err(self.tls_error(TlsError::new(TlsFailure::OutputFull, 0, None)));
+                }
             }
         }
     }
@@ -758,6 +765,12 @@ impl Link {
             t.data_from = start;
             t.data_to = end;
             if matches!(ev, Ev::OutputFull) && written == 0 {
+                if t.cout.capacity() == 0 {
+                    // `cout` is out with a send and its place holds a stand-in with
+                    // no room. Nothing is lost: the engine is asked again, with the
+                    // same input, when the buffer comes back.
+                    return Ok(TlsNext::OutputBusy);
+                }
                 return Err(self.tls_error(TlsError::new(TlsFailure::OutputFull, 0, None)));
             }
             t.event = Some(ev);
