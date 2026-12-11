@@ -3718,6 +3718,18 @@ fn drive<G: Gate, S: Session>(
                     continue;
                 }
                 input.changed = false;
+                // A post that is already queued reaches the session before the
+                // wait: the wake that announced it may have been spent on an earlier
+                // post of the same burst, or taken by a wait inside a flush.
+                if !w.shared.workers[w.idx].completer.ring.is_empty() {
+                    if let Some((token, value)) = take_post(w, link) {
+                        match call(w, link, s, |s, cx| s.on_wake(cx, token, value)).0 {
+                            Some(next) => step = next,
+                            None => return CloseReason::SessionPanicked,
+                        }
+                        continue;
+                    }
+                }
                 link.settle_phase(input.bytes().is_empty());
                 link.set_deadline_scale(w.shared.deadline_scale());
                 link.set_rescales();

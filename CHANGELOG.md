@@ -11,6 +11,30 @@
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-10
+
+Posts on the blocking driver are no longer lost, and `Completer::post` says
+what a caller can rely on. No API change.
+
+### Fixed
+
+- Blocking driver: a second post to a worker before it took the first broke
+  that worker's completion queue (it held one slot, and the ring needs two),
+  so every later post on it returned `Ok` and never arrived. The queue now has
+  at least two slots, and the blocking default `completion_queue` is 2.
+- Blocking driver: a post queued behind one just delivered waited for the
+  next post or the next input. It now reaches the session before the
+  connection waits for input again.
+
+### Changed
+
+- `Completer::post` documents delivery: after the last post that returned
+  `Ok`, `on_wake` runs at least once more unless the connection closes, the
+  last call carries the last post, calls keep posting order, and earlier
+  posts may be merged into a later one (the reactor keeps one waiting post per
+  connection).
+- `LimitsBuilder::completion_queue` rounds up to at least 2.
+
 ## [0.8.11] - 2026-12-10
 
 A failed build gives back the sockets it was given. Additive: every 0.8
@@ -911,7 +935,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.11...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.12...HEAD
+[0.8.12]: https://github.com/jamesgober/net-io/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/jamesgober/net-io/compare/v0.8.9...v0.8.10
 [0.8.9]: https://github.com/jamesgober/net-io/compare/v0.8.8...v0.8.9

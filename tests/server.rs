@@ -1034,6 +1034,87 @@ fn test_post_wakes_a_connection_waiting_for_input() {
     }
 }
 
+/// A burst of posts to a connection that waits for input: the session hears the
+/// last one, and never an older value after a newer one. Posts that arrive while
+/// it is busy may be merged into the last (the reactor keeps one per connection).
+/// On the blocking driver this lost every post after the first two: its queue of
+/// one slot broke on a second push, and a post queued behind a delivered one
+/// waited for a wake that had already been spent.
+#[test]
+fn test_a_burst_of_posts_ends_with_the_last_value() {
+    use std::io::{BufRead, BufReader};
+    const POSTS: u64 = 200;
+    struct Push(mpsc::Sender<(net_io::Completer, net_io::ConnectionId)>);
+    impl Session for Push {
+        fn on_open(&mut self, cx: &mut SessionContext<'_>) -> Step {
+            let _ = self.0.send((cx.completer(), cx.info().id));
+            Step::Read
+        }
+        fn on_data(&mut self, _: &mut SessionContext<'_>, input: &mut Input) -> Step {
+            let n = input.bytes().len();
+            input.consume(n);
+            Step::Read
+        }
+        fn on_wake(&mut self, cx: &mut SessionContext<'_>, _: u32, value: u64) -> Step {
+            let _ = cx.output().push(format!("{value}\n").as_bytes());
+            Step::Write
+        }
+        fn on_writable(&mut self, _: &mut SessionContext<'_>) -> Step {
+            Step::Read
+        }
+    }
+    for &driver in DRIVERS {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let server = ServerBuilder::new()
+            .listener(ListenerSpec::tcp("127.0.0.1:0"))
+            .driver(driver)
+            .workers(2)
+            .sessions(move |_: &ConnectionInfo| Push(tx.lock().expect("lock").clone()))
+            .gate(AllowAll)
+            .build()
+            .expect("build");
+        server.open_door().expect("open");
+        let c = client(addr(&server));
+        c.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (completer, id) = rx.recv_timeout(Duration::from_secs(5)).expect("opened");
+        std::thread::sleep(Duration::from_millis(100));
+        std::thread::spawn(move || {
+            // A full queue refuses a post; this poster tries the same value again,
+            // so the last value is always one that was accepted.
+            for v in 1..=POSTS {
+                loop {
+                    match completer.post(id, 1, v) {
+                        Ok(()) => break,
+                        Err(net_io::PostError::Full) => std::thread::yield_now(),
+                        Err(e) => panic!("post: {e}"),
+                    }
+                }
+            }
+        })
+        .join()
+        .expect("poster");
+        let mut lines = BufReader::new(c);
+        let mut last = 0;
+        while last < POSTS {
+            let mut line = String::new();
+            let n = lines
+                .read_line(&mut line)
+                .unwrap_or_else(|e| panic!("{driver:?}: after {last}: {e}"));
+            assert!(
+                n > 0,
+                "{driver:?}: closed after {last}: {:?}",
+                server.stats()
+            );
+            let v: u64 = line.trim().parse().expect("a value");
+            assert!(v > last, "{driver:?}: {v} after {last}");
+            last = v;
+        }
+        assert_eq!(server.stats().stale_completions, 0, "{driver:?}");
+    }
+}
+
 /// serve-net 0.5 item 2: with an injected clock on the reactor, a connection that
 /// answered its deadline and closed gracefully, then `shutdown`: it returns.
 #[test]

@@ -63,9 +63,14 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
-    /// A ring of `capacity` rounded up to a power of two (at least 1).
+    /// A ring of `capacity` rounded up to a power of two, and at least 2.
+    ///
+    /// One slot is not a ring: a slot's sequence after a push (`pos + 1`) is the
+    /// sequence a free slot has for the next push, so a second push would
+    /// overwrite the first and leave the head waiting for a sequence that never
+    /// comes, losing every later post.
     pub(crate) fn new(capacity: usize) -> Ring {
-        let cap = capacity.max(1).next_power_of_two();
+        let cap = capacity.max(2).next_power_of_two();
         let slots = (0..cap)
             .map(|i| Slot {
                 seq: AtomicUsize::new(i),
@@ -136,7 +141,8 @@ impl Ring {
         Some(item)
     }
 
-    #[cfg(all(test, not(net_io_loom)))]
+    /// Whether nothing is waiting, from the owning thread: one load of the head
+    /// slot's sequence, which only a push or pop writes.
     pub(crate) fn is_empty(&self) -> bool {
         let pos = self.head.load(Ordering::Relaxed);
         self.slots[pos & self.mask].seq.load(Ordering::Acquire) != pos.wrapping_add(1)
@@ -207,6 +213,25 @@ pub struct Completer {
 
 impl Completer {
     /// Posts a completion for `connection`. Never blocks.
+    ///
+    /// # Delivery
+    ///
+    /// Posts to one connection may be merged. What a caller can rely on:
+    ///
+    /// - After the last post that returned `Ok`, the session's
+    ///   [`on_wake`](crate::Session::on_wake) runs at least once more, unless the
+    ///   connection closes first.
+    /// - The last `on_wake` carries that last post's `token` and `value`.
+    /// - Calls come in posting order: a session never sees an older post after a
+    ///   newer one.
+    /// - Earlier posts may be dropped in favour of a later one. The reactor keeps
+    ///   one waiting post per connection, so posts that arrive while the session
+    ///   is busy (writing, or between calls) replace each other. A session that
+    ///   needs every value keeps them itself (a queue it fills before posting)
+    ///   and treats the post as "look again".
+    ///
+    /// A post to a connection that has closed is dropped and counted in
+    /// `ServerStats::stale_completions`.
     ///
     /// # Errors
     ///
@@ -282,6 +307,22 @@ mod tests {
         assert!(r.is_empty());
         assert!(r.push(post(6)));
         assert_eq!(r.pop(), Some(post(6)));
+    }
+
+    /// Asked for one slot, the ring has two: with one, a second push overwrote the
+    /// first and every later pop found nothing.
+    #[test]
+    fn test_ring_of_one_holds_two_in_order() {
+        let r = Ring::new(1);
+        assert_eq!(r.capacity(), 2);
+        for round in 0..3 {
+            assert!(r.push(post(round * 2 + 1)));
+            assert!(r.push(post(round * 2 + 2)));
+            assert!(!r.push(post(99)));
+            assert_eq!(r.pop(), Some(post(round * 2 + 1)));
+            assert_eq!(r.pop(), Some(post(round * 2 + 2)));
+            assert_eq!(r.pop(), None);
+        }
     }
 
     #[test]

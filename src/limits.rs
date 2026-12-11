@@ -265,7 +265,7 @@ impl Effective {
             read_class: SizeClass::MEDIUM,
             read_class_max: SizeClass::LARGE,
             output_budget: 64 * 1024,
-            completion_queue: if blocking { 1 } else { 1024 },
+            completion_queue: if blocking { 2 } else { 1024 },
             buffer_budget: if blocking { 64 << 20 } else { 512 << 20 },
             drain_timeout: Duration::from_secs(30),
             first_request_grace: Duration::from_secs(1),
@@ -802,7 +802,8 @@ impl LimitsBuilder {
         self
     }
 
-    /// A worker's completion queue length, rounded up to a power of two.
+    /// A worker's completion queue length, rounded up to a power of two, and at
+    /// least 2.
     pub fn completion_queue(mut self, n: u32) -> Self {
         self.limits.completion_queue = Some(n);
         self
@@ -866,7 +867,7 @@ impl LimitsBuilder {
         self.check()?;
         let mut limits = self.limits;
         if let Some(n) = limits.completion_queue {
-            limits.completion_queue = Some(n.next_power_of_two());
+            limits.completion_queue = Some(n.max(2).next_power_of_two());
         }
         Ok(limits)
     }
@@ -1151,6 +1152,8 @@ mod tests {
     fn test_completion_queue_rounded_to_power_of_two() {
         let l = Limits::builder().completion_queue(1000).build().unwrap();
         assert_eq!(l.completion_queue(), Some(1024));
+        let l = Limits::builder().completion_queue(1).build().unwrap();
+        assert_eq!(l.completion_queue(), Some(2));
     }
 
     #[test]

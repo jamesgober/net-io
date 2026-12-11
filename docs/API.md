@@ -940,7 +940,7 @@ impl LimitsBuilder {
     pub fn proxy_header_max(self, v2_body_bytes: u16) -> Self;
     pub fn read_class(self, initial: SizeClass, max: SizeClass) -> Self;
     pub fn output_budget(self, bytes: u32) -> Self;
-    pub fn completion_queue(self, n: u32) -> Self;             // rounded up to a power of two
+    pub fn completion_queue(self, n: u32) -> Self;             // rounded up to a power of two, at least 2
     pub fn buffer_budget(self, bytes: u64) -> Self;
     pub fn drain_timeout(self, d: Duration) -> Self;
     pub fn first_request_grace(self, d: Duration) -> Self;      // 0.8.0; zero: a drain closes it at once
@@ -1011,7 +1011,7 @@ assert!(Limits::builder().max_connections(100).build().is_ok()); // max_per_sour
 | PROXY v1 line | 107 B (fixed) | same | oversized v1 lines | the specification's maximum |
 | `read_class` | 16 KiB, may grow to 64 KiB | same | memory per connection | a typical request head fits 16 KiB |
 | `output_budget` | 64 KiB of pool memory per connection | same | memory per connection | static slices and file ranges do not count |
-| `completion_queue` | 1,024 per worker | 1 per worker | offload floods | a blocking worker serves one connection |
+| `completion_queue` | 1,024 per worker | 2 per worker | offload floods | a blocking worker serves one connection; the ring needs two slots |
 | `buffer_budget` | 512 MiB | 64 MiB | total memory | at least `workers x 64 KiB x 2` (checked) |
 | `drain_timeout` | 30 s | 30 s | hung shutdowns | matches common orchestrator grace periods |
 | `first_request_grace` | 1 s | same | a drain closing a connection whose first request is still on its way, so the client finds it closed unanswered | from its accept, how long a drain lets a connection that has received nothing bring its first request before it counts as idle; the drain deadline still bounds it, and a shed does not wait (D-189, `0.8.0`) |
