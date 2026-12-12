@@ -1,0 +1,235 @@
+//! Waking a blocking worker out of its receive (D-248): on Linux a signal ends the
+//! receive, elsewhere the worker polls first. Either way no wake is lost, and the
+//! owner can choose the signal or turn it off.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{addr, client};
+use net_io::{
+    AllowAll, Completer, ConfigReason, ConnectionId, ConnectionInfo, DriverKind, Input,
+    ListenerSpec, NetError, ServerBuilder, Session, SessionContext, Step, WakeSignal,
+};
+
+type Opened = mpsc::Sender<(Completer, ConnectionId)>;
+
+/// Hands out its completer, swallows input, and writes each post's value on a line.
+struct Poster(Opened);
+
+impl Session for Poster {
+    fn on_open(&mut self, cx: &mut SessionContext<'_>) -> Step {
+        let _ = self.0.send((cx.completer(), cx.info().id));
+        Step::Read
+    }
+    fn on_data(&mut self, _: &mut SessionContext<'_>, input: &mut Input) -> Step {
+        let n = input.bytes().len();
+        input.consume(n);
+        Step::Read
+    }
+    fn on_wake(&mut self, cx: &mut SessionContext<'_>, _: u32, value: u64) -> Step {
+        let _ = cx.output().push(format!("{value}\n").as_bytes());
+        Step::Write
+    }
+    fn on_writable(&mut self, _: &mut SessionContext<'_>) -> Step {
+        Step::Read
+    }
+}
+
+fn poster_server(
+    signal: WakeSignal,
+) -> (net_io::Server, mpsc::Receiver<(Completer, ConnectionId)>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let server = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(DriverKind::Blocking)
+        .workers(2)
+        .wake_signal(signal)
+        .sessions(move |_: &ConnectionInfo| Poster(tx.lock().expect("lock").clone()))
+        .gate(AllowAll)
+        .build()
+        .expect("build");
+    server.open_door().expect("open");
+    (server, rx)
+}
+
+/// Posts race a worker that keeps receiving (a writer keeps it busy): each post
+/// is answered within two seconds, so a wake that missed the receive would fail.
+#[test]
+fn test_wakes_racing_receives_are_never_lost() {
+    const POSTS: u64 = 5_000;
+    for signal in [WakeSignal::Auto, WakeSignal::Off] {
+        let (server, rx) = poster_server(signal);
+        let c = client(addr(&server));
+        c.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let (completer, id) = rx.recv_timeout(Duration::from_secs(5)).expect("opened");
+        let mut writer = c.try_clone().expect("clone");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        // Bytes now and then, so the worker goes in and out of its receive while
+        // posts arrive, at every offset from them.
+        let busy = std::thread::spawn(move || {
+            let mut n = 0u32;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                if writer.write_all(b"x").is_err() {
+                    break;
+                }
+                n = n.wrapping_add(1);
+                if n % 7 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let mut lines = BufReader::new(c);
+        for v in 1..=POSTS {
+            loop {
+                match completer.post(id, 1, v) {
+                    Ok(()) => break,
+                    Err(net_io::PostError::Full) => std::thread::yield_now(),
+                    Err(e) => panic!("{signal:?}: post {v}: {e}"),
+                }
+            }
+            let mut line = String::new();
+            let n = lines
+                .read_line(&mut line)
+                .unwrap_or_else(|e| panic!("{signal:?}: post {v} lost: {e}"));
+            assert!(n > 0, "{signal:?}: closed at post {v}");
+            assert_eq!(line.trim(), v.to_string(), "{signal:?}");
+        }
+        // Nothing was closed under the posts (checked before the client goes).
+        assert_eq!(server.stats().closed, 0, "{signal:?}");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(lines);
+        let _ = busy.join();
+        let _ = server.shutdown(Instant::now() + Duration::from_secs(2));
+    }
+}
+
+/// A drain reaches idle connections at once, kick or poll, many times over.
+#[test]
+fn test_drains_reach_idle_receivers() {
+    for signal in [WakeSignal::Auto, WakeSignal::Off] {
+        for round in 0..20 {
+            let (server, rx) = poster_server(signal);
+            let mut conns: Vec<_> = (0..2).map(|_| client(addr(&server))).collect();
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(5)).expect("opened");
+            }
+            // Let both settle into their receive.
+            std::thread::sleep(Duration::from_millis(20));
+            let report = server.shutdown(Instant::now() + Duration::from_secs(5));
+            assert!(
+                report.took < Duration::from_secs(1),
+                "{signal:?} round {round}: {:?}",
+                report.took
+            );
+            assert_eq!(report.graceful, 2, "{signal:?} round {round}: {report:?}");
+            for c in &mut conns {
+                assert!(common::closed_by_server(c), "{signal:?} round {round}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_the_signal_in_use_is_reported() {
+    let (server, _rx) = poster_server(WakeSignal::Auto);
+    let s = server.wake_signal();
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        let s = s.expect("a free realtime signal");
+        // Auto again takes the same one: net-io holds it already.
+        let (again, _rx) = poster_server(WakeSignal::Auto);
+        assert_eq!(again.wake_signal(), Some(s));
+        // Naming the one net-io holds is accepted.
+        let (named, _rx) = poster_server(WakeSignal::Number(s));
+        assert_eq!(named.wake_signal(), Some(s));
+    } else {
+        assert_eq!(s, None);
+    }
+    let (off, _rx) = poster_server(WakeSignal::Off);
+    assert_eq!(off.wake_signal(), None);
+}
+
+#[test]
+fn test_a_named_signal_must_be_realtime() {
+    let built = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(DriverKind::Blocking)
+        .wake_signal(WakeSignal::Number(10))
+        .sessions(|_: &ConnectionInfo| Poster(mpsc::channel().0))
+        .gate(AllowAll)
+        .build();
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        assert!(matches!(
+            built,
+            Err(NetError::InvalidConfig {
+                field: "wake_signal",
+                reason: ConfigReason::TooSmall { .. }
+            })
+        ));
+    } else {
+        // Other systems never use a signal; the choice is ignored.
+        assert!(built.is_ok());
+    }
+}
+
+/// A realtime signal the program handles itself is never taken: naming it fails,
+/// and `Auto` passes it by.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_a_signal_with_a_handler_is_never_taken() {
+    extern "C" fn mine(_: libc::c_int) {}
+    // SAFETY: test only; installs a handler that does nothing on SIGRTMIN + 1,
+    // a signal no other test uses.
+    let s = unsafe {
+        let s = libc::SIGRTMIN() + 1;
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = mine as extern "C" fn(libc::c_int) as usize;
+        assert_eq!(libc::sigaction(s, &act, std::ptr::null_mut()), 0);
+        s
+    };
+    let built = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(DriverKind::Blocking)
+        .wake_signal(WakeSignal::Number(s))
+        .sessions(|_: &ConnectionInfo| Poster(mpsc::channel().0))
+        .gate(AllowAll)
+        .build();
+    assert!(matches!(
+        built,
+        Err(NetError::InvalidConfig {
+            field: "wake_signal",
+            reason: ConfigReason::InUse
+        })
+    ));
+    let (server, _rx) = poster_server(WakeSignal::Auto);
+    assert_ne!(server.wake_signal(), Some(s));
+}
+
+/// The reactor never uses a signal.
+#[cfg(feature = "reactor")]
+#[test]
+fn test_the_reactor_takes_no_signal() {
+    let server = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(DriverKind::Reactor)
+        .sessions(|_: &ConnectionInfo| Poster(mpsc::channel().0))
+        .gate(AllowAll)
+        .build()
+        .expect("build");
+    assert_eq!(server.wake_signal(), None);
+}

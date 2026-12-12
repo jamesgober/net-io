@@ -617,6 +617,7 @@ pub enum ConfigReason {
     Inconsistent,                           // values that contradict each other (for example pressure.high <= pressure.low)
     Malformed,                              // a byte or character the value cannot hold (a NUL in a socket path)
     InsecureDirectory,                      // a socket's directory is writable by other users and not sticky (0.7.2)
+    InUse,                                  // someone else holds it: a signal with another handler (0.8.13)
 }
 ```
 
@@ -1624,6 +1625,7 @@ impl<W, G, S, T> ServerBuilder<W, G, S, T> {
     pub fn trusted_proxies(self, proxies: TrustedProxies) -> Self;
     pub fn control<C: ControlLine>(self, line: Arc<C>) -> Self;
     pub fn placement(self, placement: Placement) -> Self;               // P2, 0.6.0: Off (default), PinPerCore, Explicit(Vec<usize>)
+    pub fn wake_signal(self, signal: WakeSignal) -> Self;               // P1, 0.8.13: Auto (default), Number(i32), Off
     pub fn udp_sessions<F: UdpSessionFactory>(self, factory: F) -> /* UDP only, or Self beside sessions or a handler */; // P2, 0.6.0
     pub fn wipe_buffers(self, on: bool) -> Self;                         // default true
     pub fn clock<K: Clock>(self, clock: Arc<K>) -> Self;                 // tests
@@ -1657,6 +1659,7 @@ A builder without `sessions`/`handler`/`udp_sessions` has no `build` method: for
 | `trusted_proxies` | required when any listener has `ProxyMode::Required` | `InvalidConfig { field: "trusted_proxies", reason: Missing }` | P0 | 2 | `0.4.0` |
 | `control` | | | P1 | 2 | `0.3.0` |
 | `placement` | worker CPU placement: `PinPerCore` puts worker `n` on CPU `n`, `Explicit` on the listed CPUs in turn; a pin that fails leaves the worker unpinned | `Unsupported` on macOS, `InvalidConfig` for an empty list | P2 | 2 | `0.6.0` |
+| `wake_signal` | how a blocking worker on Linux is woken while it receives between requests: see [Wake signal](#wake-signal); ignored by the reactor and on other systems | `InvalidConfig { field: "wake_signal" }`: `TooSmall` or `TooLarge` for a number outside `SIGRTMIN..=SIGRTMAX`, `InUse` for one with another handler | P1 | 2 | `0.8.13` |
 | `wipe_buffers` | zero the used part of every buffer when it returns to a pool (on by default; turn off only for traffic that never carries secrets) | | P1 | 2 | `0.3.0` |
 | `clock` | inject a [`ManualClock`](#time) | | P2 | 3 | `0.3.0` |
 
@@ -1683,6 +1686,28 @@ let report = server.shutdown(Instant::now() + Duration::from_secs(30));
 println!("{report:?}");
 # Ok::<(), net_io::NetError>(())
 ```
+
+### Wake signal
+
+```rust
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakeSignal {
+    #[default]
+    Auto,          // the highest realtime signal with no handler, or the one net-io already holds; none free: poll
+    Number(i32),   // this realtime signal; the build fails if it is outside SIGRTMIN..=SIGRTMAX or has another handler
+    Off,           // no signal: poll before each such receive, as before 0.8.13
+}
+```
+
+A blocking worker that waits for the next request, or that may get a post from another thread, must be reachable by a drain and a post. On Linux it used to `poll` its socket and wake channel before each such receive (D-178). With a wake signal (`0.8.13`, D-248) it receives at once, and a wake that finds it inside the receive ends it: the waker sets the socket non-blocking and sends the signal to that worker's thread. The receive returns `EINTR` (a socket with a receive timeout is never restarted) or, if the signal came just before it, `EAGAIN`; the worker makes the socket blocking again and handles the wake. One atomic word per worker holds the state and the count of wakes, so a wake is either seen before the receive or kicks it (checked under loom).
+
+- **The handler.** It does nothing, so it is async-signal-safe and leaves `errno` alone. It is installed process-wide with `SA_RESTART`, and only on a realtime signal whose disposition is still the default: net-io never replaces a handler. Interrupted system calls elsewhere in the process restart, and the signal is only ever sent to a blocking worker inside its receive, whose pending signal is taken before the worker runs session code.
+- **Sharing.** Every server in the process uses the one signal net-io holds. A program that uses realtime signals picks `Number` for one it leaves to net-io, or `Off`. A program that installs its own handler on net-io's signal after the server starts takes it over (kicks then run its handler, so keep it trivial or choose `Off`). A session must not block the signal on its worker thread: a kicked receive would then run until its timeout.
+- **Where.** Linux on x86_64 and aarch64, blocking driver only. The reactor, other systems, and `Off` keep the `poll`. `Server::wake_signal` says which applies.
+- **Cost.** Per request, the `poll` and its wait-queue work are gone (serve-net measured that `poll` at about 2.3 us per request with http-net); the receive's `SO_RCVTIMEO` is set only when it moves by more than a tick. Per wake that finds the worker inside a receive: an `ioctl`, a `tgkill`, and an `ioctl` back on the worker [est. 2 to 4 us, wakes only]. A wake that arrives outside a receive costs nothing extra.
+
+Security: no change in what reaches a session; a drain still closes an idle connection at once and a post still reaches it. The signal is sent only to net-io's own threads (`pthread_kill`, never a process-wide `kill`). P1, Tier 2, `0.8.13`.
 
 ### `ListenerSpec`
 
@@ -1729,6 +1754,7 @@ impl Server {
     pub fn handle(&self) -> ServerHandle;
     pub fn stats(&self) -> Stats;
     pub fn listeners(&self) -> &[ListenerInfo];
+    pub fn wake_signal(&self) -> Option<i32>;                                // 0.8.13
 }
 impl Drop for Server;   // shutdown with the drain timeout as the deadline
 ```
@@ -1748,6 +1774,7 @@ impl Drop for Server;   // shutdown with the drain timeout as the deadline
 | `handle` | a cloneable handle for other threads | | `Arc` clone | P0 | 2 | `0.3.0` |
 | `stats` | sum of per-worker snapshots, each consistent (a worker's counters are read under a sequence lock, D-069) | | O(workers) | P1 | 2 | `0.3.0` |
 | `listeners` | facts about each bound listener | | none | P0 | 2 | `0.3.0` |
+| `wake_signal` | the realtime signal blocking workers are kicked with ([Wake signal](#wake-signal)); `None` when they `poll` first: the reactor, other systems, `WakeSignal::Off`, or no free signal | | none | P1 | 2 | `0.8.13` |
 
 A `Server` must not be used in a process created by `fork` after it was built: the cold calls (`open_door`, `adopt`, `shutdown`) check the process id and return `ForkedChild`.
 
@@ -1765,6 +1792,7 @@ impl ServerHandle {
     pub fn completer(&self, worker: WorkerId) -> Option<Completer>;
     pub fn stats(&self) -> Stats;
     pub fn door(&self) -> DoorState;
+    pub fn wake_signal(&self) -> Option<i32>;   // 0.8.13, as Server::wake_signal
 }
 ```
 
