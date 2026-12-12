@@ -381,7 +381,11 @@ pub(crate) mod os {
                 offset_of!(libc::sigaction, sa_flags)
             );
             assert_eq!(size_of::<[u64; 16]>(), size_of::<libc::sigset_t>());
-            assert_eq!(super::FIONBIO, libc::FIONBIO);
+            // glibc types the request `c_ulong` and musl `c_int`; the value is what
+            // reaches the system call.
+            #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+            let fionbio = libc::FIONBIO as u64;
+            assert_eq!(super::FIONBIO, fionbio);
             assert_eq!(super::SA_RESTART, libc::SA_RESTART);
             assert_eq!(super::SA_SIGINFO, libc::SA_SIGINFO);
             assert_eq!(super::range(), (libc::SIGRTMIN(), libc::SIGRTMAX()));

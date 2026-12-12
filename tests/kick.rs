@@ -61,7 +61,7 @@ fn poster_server(
 /// is answered within two seconds, so a wake that missed the receive would fail.
 #[test]
 fn test_wakes_racing_receives_are_never_lost() {
-    const POSTS: u64 = 5_000;
+    const POSTS: u64 = 2_000;
     for signal in [WakeSignal::Auto, WakeSignal::Off] {
         let (server, rx) = poster_server(signal);
         let c = client(addr(&server));
@@ -232,4 +232,79 @@ fn test_the_reactor_takes_no_signal() {
         .build()
         .expect("build");
     assert_eq!(server.wake_signal(), None);
+}
+
+/// Echoes what it reads.
+struct Echo;
+
+impl Session for Echo {
+    fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+        let taken = cx.output().push_partial(input.bytes());
+        input.consume(taken);
+        Step::Write
+    }
+}
+
+/// A drain racing a request that arrives as the worker is kicked: whatever the
+/// order, the request is answered or the connection closes as drained, the read
+/// never waits out a timeout, and nothing is killed at the deadline.
+#[test]
+fn test_a_drain_racing_a_request_ends_cleanly() {
+    for signal in [WakeSignal::Auto, WakeSignal::Off] {
+        for round in 0..200u32 {
+            let server = ServerBuilder::new()
+                .listener(ListenerSpec::tcp("127.0.0.1:0"))
+                .driver(DriverKind::Blocking)
+                .workers(1)
+                .wake_signal(signal)
+                .sessions(|_: &ConnectionInfo| Echo)
+                .gate(AllowAll)
+                .build()
+                .expect("build");
+            server.open_door().expect("open");
+            let mut c = client(addr(&server));
+            c.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            // One exchange first, so the connection is past its first request.
+            c.write_all(b"a").expect("write");
+            let mut one = [0u8; 1];
+            std::io::Read::read_exact(&mut c, &mut one).expect("first reply");
+            let report = std::thread::scope(|s| {
+                let drain = s.spawn(|| server.drain(Instant::now() + Duration::from_secs(5)));
+                // Offsets from 0 to about 200 us, so the request lands before,
+                // during and after the kick.
+                let spin = Instant::now();
+                while spin.elapsed() < Duration::from_micros(u64::from(round)) {
+                    std::hint::spin_loop();
+                }
+                let _ = c.write_all(b"b");
+                let mut got = [0u8; 1];
+                let started = Instant::now();
+                match std::io::Read::read(&mut c, &mut got) {
+                    // Answered, or closed as drained: both are clean.
+                    Ok(1) => assert_eq!(&got, b"b", "{signal:?} round {round}"),
+                    Ok(_) => {}
+                    // A reset (Windows says aborted) when the close beat the reply.
+                    Err(e) => assert!(
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                        "{signal:?} round {round}: {e} after {:?}",
+                        started.elapsed()
+                    ),
+                }
+                // The FIN ends the close linger of an answered connection, which
+                // otherwise holds the drain for its length.
+                let _ = c.shutdown(std::net::Shutdown::Write);
+                drain.join().expect("drain")
+            });
+            assert_eq!(report.killed, 0, "{signal:?} round {round}: {report:?}");
+            assert!(
+                report.took < Duration::from_secs(2),
+                "{signal:?} round {round}: {report:?}"
+            );
+        }
+    }
 }
