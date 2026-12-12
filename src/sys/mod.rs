@@ -69,6 +69,9 @@ pub(crate) use pipe::{
 
 mod kill;
 
+mod kick;
+pub(crate) use kick::{Kick, Refused as KickRefused, os as kick_os};
+
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;

@@ -2081,6 +2081,21 @@ impl Wake {
         }
     }
 
+    /// Kicks are a Linux mechanism (D-248): Windows workers always wait first.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn kick(&self) -> Option<&super::Kick> {
+        None
+    }
+
+    /// Kicks are a Linux mechanism: nothing to turn on.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn enable_kick(&self, _: i32) {}
+
+    /// Kicks are a Linux mechanism: nothing heard through one to consume.
+    pub(crate) fn clear(&self) {
+        self.drain();
+    }
+
     fn drain(&self) {
         self.channel.drain();
     }

@@ -11,6 +11,32 @@
 
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-11
+
+The blocking driver on Linux no longer waits before each receive between
+requests. Additive: every 0.8 program builds unchanged.
+
+### Changed
+
+- Blocking driver, Linux (x86_64, aarch64): a worker waiting for the next
+  request, or one another thread may post to, receives at once instead of
+  calling `poll` first. A wake (a post, a drain, `wake_all`) that finds it
+  inside the receive ends it with a realtime signal sent to that thread. One
+  system call less per request: 2.02 against 3.00, and about 2.3 us less CPU
+  per request at 64 connections in serve-net's harness.
+- net-io installs a handler that does nothing, with `SA_RESTART`, on the
+  highest realtime signal that has no handler, once per process. It never
+  replaces a handler. The reactor, other systems, and a process with no free
+  realtime signal keep the `poll`.
+
+### Added
+
+- `ServerBuilder::wake_signal(WakeSignal)`: `Auto` (default), `Number(n)` for
+  a realtime signal the program leaves to net-io, or `Off` for the `poll`.
+- `Server::wake_signal` and `ServerHandle::wake_signal`: the signal in use,
+  or `None`.
+- `ConfigReason::InUse`: a named signal already has another handler.
+
 ## [0.8.12] - 2026-12-10
 
 Posts on the blocking driver are no longer lost, and `Completer::post` says
@@ -63,6 +89,8 @@ Two fixes for TLS on the reactor. No API change.
   past a PROXY header) is handed to the session in a loop. It took one level of
   the worker's stack per record before, so a read that held thousands of small
   records could run the stack out.
+
+Security advisory: [GHSA-8jc9-mhxg-3jq9](https://github.com/jamesgober/net-io/security/advisories/GHSA-8jc9-mhxg-3jq9) (the stack overflow fixed above).
 
 ## [0.8.9] - 2026-12-09
 
@@ -935,7 +963,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.12...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.13...HEAD
+[0.8.13]: https://github.com/jamesgober/net-io/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/jamesgober/net-io/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11
 [0.8.10]: https://github.com/jamesgober/net-io/compare/v0.8.9...v0.8.10
