@@ -108,6 +108,9 @@ enum Wait {
     Flush,
     /// A flush, then the close.
     FlushClose,
+    /// `Step::Yield`: on the worker's queue of connections to resume, for
+    /// `on_writable` at the next pass.
+    Yield,
     /// A completion or the deadline.
     Park(Instant),
     /// FIN sent: reading and discarding until the peer closes.
@@ -183,6 +186,9 @@ struct Conn<S> {
     closing: Option<CloseReason>,
     /// A completion that arrived before the session parked.
     posted: Option<(u32, u64)>,
+    /// On the worker's `yielded` queue for a `Step::Yield`: queued once however
+    /// often the session yields before its turn comes.
+    yielding: bool,
     proxy: Option<Box<ProxyWait>>,
     /// Bytes the linger may still discard.
     linger_left: u32,
@@ -454,21 +460,59 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
     }
 
-    /// File sends that gave way at the last look at the OS go on, oldest first.
+    /// File sends that gave way, and sessions that yielded, go on, oldest first.
+    /// One pass: what yields again (or gives way again) waits for the next one, after
+    /// the worker has looked at the OS, its timers, kills, and posts.
     fn resume_yielded(&mut self) {
         for _ in 0..self.yielded.len() {
             let Some((index, token)) = self.yielded.pop_front() else {
                 return;
             };
             let wait = match self.conn(index) {
-                Some(c)
-                    if c.token == token && c.sending == Sending::None && c.closing.is_none() =>
-                {
+                Some(c) if c.token == token => {
+                    let queued = std::mem::take(&mut c.yielding);
+                    if c.sending != Sending::None || c.closing.is_some() {
+                        continue;
+                    }
+                    if c.wait == Wait::Yield && !queued {
+                        // Already resumed through an earlier entry.
+                        continue;
+                    }
                     c.wait
                 }
                 _ => continue,
             };
-            self.flush_and_continue(index, wait);
+            if wait == Wait::Yield {
+                self.resume_yield(index);
+            } else {
+                self.flush_and_continue(index, wait);
+            }
+        }
+    }
+
+    /// `Step::Yield` with everything sent: the connection waits for the next pass.
+    fn queue_yield(&mut self, index: u32) {
+        let Some(c) = self.conn(index) else { return };
+        c.wait = Wait::Yield;
+        if !c.yielding {
+            c.yielding = true;
+            let token = c.token;
+            self.yielded.push_back((index, token));
+        }
+        // Only the exchange deadline runs: no peer is being waited for.
+        self.arm_timer(index);
+    }
+
+    fn resume_yield(&mut self, index: u32) {
+        let Some(c) = self.conn(index) else { return };
+        let now = c.link.now();
+        if c.link.yield_turn(now).is_err() {
+            let reason = c.link.reason_or(CloseReason::Io(OsErrorClass::Other(0)));
+            return self.close(index, reason);
+        }
+        match self.call(index, |s, cx| s.on_writable(cx)) {
+            Some(next) => self.run(index, next),
+            None => self.close(index, CloseReason::SessionPanicked),
         }
     }
 
@@ -759,6 +803,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             readable: false,
             closing: None,
             posted: None,
+            yielding: false,
             proxy: None,
             linger_left: 0,
             opened: false,
@@ -1425,6 +1470,12 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                         Some(next) => step = next,
                         None => return self.close(index, CloseReason::SessionPanicked),
                     },
+                    Flushed::Waiting => return,
+                },
+                // A send that has to wait already gives the worker back: its
+                // completion calls `on_writable`, as for `Write`.
+                Step::Yield => match self.flush(index, Wait::Flush) {
+                    Flushed::Done => return self.queue_yield(index),
                     Flushed::Waiting => return,
                 },
                 Step::Park { until } => {
@@ -2356,6 +2407,10 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let at = match c.wait {
             Wait::Handshake | Wait::Read => c.link.read_timer(now),
             Wait::Flush | Wait::FlushClose => c.link.write_timer(now),
+            Wait::Yield => match c.link.yield_timer() {
+                Some(at) => at,
+                None => return,
+            },
             Wait::Park(until) | Wait::Linger(until) => until,
             Wait::Closing => return,
         };
@@ -2400,6 +2455,13 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                 }
             },
             Wait::Flush | Wait::FlushClose => match c.link.write_check(now) {
+                Ok(()) => self.arm_timer(index),
+                Err(_) => {
+                    let reason = c.link.reason_or(CloseReason::Io(OsErrorClass::Other(0)));
+                    self.close(index, reason);
+                }
+            },
+            Wait::Yield => match c.link.yield_check(now) {
                 Ok(()) => self.arm_timer(index),
                 Err(_) => {
                     let reason = c.link.reason_or(CloseReason::Io(OsErrorClass::Other(0)));

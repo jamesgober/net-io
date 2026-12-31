@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "net-io"
-version = "0.8.14"
+version = "0.8.15"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
