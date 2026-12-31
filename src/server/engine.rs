@@ -3810,6 +3810,24 @@ fn drive<G: Gate, S: Session>(
                 },
                 Err(reason) => return reason,
             },
+            // The connection has this thread to itself: the yield is a turn of the
+            // loop, with the checks a wait would make (a kill, the control line at
+            // the top, the exchange deadline).
+            Step::Yield => {
+                if let Err(reason) = flush(w, link, s) {
+                    return reason;
+                }
+                if let Some(k) = link.killed() {
+                    return CloseReason::Killed(k);
+                }
+                if link.yield_turn(link.now()).is_err() {
+                    return link.reason_or(CloseReason::Io(OsErrorClass::Other(0)));
+                }
+                match call(w, link, s, |s, cx| s.on_writable(cx)).0 {
+                    Some(next) => step = next,
+                    None => return CloseReason::SessionPanicked,
+                }
+            }
             Step::Park { until } => match park(w, link, until) {
                 Parked::Fin(deadline) => {
                     match call(w, link, s, |s, cx| s.on_peer_closed_while_parked(cx)).0 {

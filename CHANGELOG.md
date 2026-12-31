@@ -11,6 +11,24 @@
 
 ## [Unreleased]
 
+## [0.8.15] - 2027-01-01
+
+`Step::Yield`: a session can give a reactor worker back between turns. Additive:
+every 0.8 program builds and behaves as before.
+
+### Added
+
+- `Step::Yield`: flushes like `Write`, then `on_writable` runs at the worker's next
+  pass instead of at once. A pass resumes each yielding connection at most once,
+  oldest first, and the worker looks at the OS, its timers, kills, and posts
+  between passes, so one connection streaming many small pieces no longer holds a
+  reactor worker for the whole body. On the blocking driver `on_writable` runs at
+  once, after a kill check and the exchange deadline. A session that returns it
+  needs net-io 0.8.15 or later.
+- Each turn of a yield chain counts as progress for the write timeout, which only
+  runs while a flush waits for the peer: a busy chain is never closed by it, a
+  peer that stops reading still is. The exchange deadline ends a chain.
+
 ## [0.8.14] - 2027-01-01
 
 A parked connection hears its peer's FIN and a reset, and still reads nothing.
@@ -994,7 +1012,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.14...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.15...HEAD
+[0.8.15]: https://github.com/jamesgober/net-io/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/jamesgober/net-io/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/jamesgober/net-io/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/jamesgober/net-io/compare/v0.8.11...v0.8.12

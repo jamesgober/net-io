@@ -1492,6 +1492,7 @@ impl SessionFactory for OnlyLoopback {
 pub enum Step {
     Read,                                   // wait for more input; queued output is NOT sent (return Write first)
     Write,                                  // flush pending output, then on_writable
+    Yield,                                  // flush, then on_writable at the worker's next pass (0.8.15)
     Park { until: Option<Instant> },        // no reads, no idle timer, until a completion or the park deadline
     Close,                                  // graceful: flush, FIN, bounded linger
     Abort,                                  // RST now
@@ -1510,6 +1511,8 @@ pub enum ParkedFin {
     Next(Step),                             // end the park and run this step
 }
 ```
+
+`Step::Yield` (P1, Tier 3, `0.8.15`) flushes like `Write`, then gives the worker back: `on_writable` runs at the worker's next pass. A pass resumes every connection that yielded before it, each at most once and oldest first; what yields again waits for the next pass, and between passes the worker looks at the OS (completions, new connections), its timers, kills, and posts, so a thousand connections yielding on one worker delay an echo by one pass (D-251). A flush that has to wait for the peer gives the worker back already, and its completion calls `on_writable`, as for `Write`. On the blocking driver the connection has its thread to itself and `on_writable` runs at once, after a kill check and the exchange deadline. The write timeout measures how long the peer takes to accept bytes and runs only while a flush waits for it; each turn of a yield chain counts as progress, as a byte sent does, so a chain that keeps working is never closed by it, and a peer that stops reading is closed one write timeout after the chain's last turn or last byte taken. The exchange deadline, if the session set one, ends a chain. A post that arrives during a yield waits for the next `Park` or `Read`, as during a `Write`. A session that returns `Yield` needs net-io 0.8.15 or later.
 
 `ParkedFin` is what `on_peer_closed_while_parked` returns. `Next(Park { until: None })` means the park timeout from now, as everywhere else. P1, Tier 3, `0.8.14`.
 
