@@ -29,6 +29,8 @@ enum Recv {
     #[default]
     None,
     Zero,
+    /// The peer's FIN or a failure, never bytes alone (a parked connection, D-250).
+    Hangup,
     Accept,
     Into(Buffer),
 }
@@ -158,6 +160,9 @@ impl ReadyDriver {
             Recv::Zero if reg.readable => {
                 local.push_back(Completion::new(token, OperationKind::Receive, Ok(0)));
             }
+            Recv::Hangup if reg.hangup => {
+                local.push_back(Completion::new(token, OperationKind::Receive, Ok(0)));
+            }
             Recv::Into(mut buffer) if reg.readable => {
                 let room = buffer.spare().len();
                 match reg.socket.recv(buffer.spare()) {
@@ -251,6 +256,27 @@ impl ReadyDriver {
                 Ok(0),
             ));
         }
+    }
+
+    /// A receive that completes (`Ok(0)`, kind `Receive`) when the peer sends FIN
+    /// or the connection fails, even behind unread bytes, and never on bytes alone:
+    /// epoll's `EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR`, kqueue's `EV_EOF`. A parked
+    /// connection watches its socket this way, so bytes the peer sends during the
+    /// park cannot wake the worker (D-250). Cancelled as a `Receive`. `false` when the
+    /// token is not registered or a receive is already out.
+    pub(crate) fn watch_hangup(&mut self, token: Token) -> bool {
+        let local = &mut self.local;
+        let Some(reg) = self
+            .regs
+            .get_mut(token.index())
+            .and_then(Option::as_mut)
+            .filter(|r| r.token == token.0 && matches!(r.recv, Recv::None))
+        else {
+            return false;
+        };
+        reg.recv = Recv::Hangup;
+        ReadyDriver::try_recv(reg, local);
+        true
     }
 
     /// Moves what finished without the OS into `out`.
@@ -434,7 +460,7 @@ impl Driver for ReadyDriver {
                         c.buffer = Some(buffer);
                         local.push_back(c);
                     }
-                    Recv::Zero | Recv::Accept => {
+                    Recv::Zero | Recv::Hangup | Recv::Accept => {
                         local.push_back(Completion::new(token, kind, aborted));
                     }
                 }

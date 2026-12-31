@@ -746,3 +746,86 @@ fn test_recv_file_fails_when_the_file_fails_after_bytes_left_the_socket() {
         "{err:?}"
     );
 }
+
+/// Parks on every request for `PARKED`, then echoes it (D-250).
+struct Parks;
+
+const PARKED: Duration = Duration::from_millis(800);
+
+impl Session for Parks {
+    fn on_data(&mut self, _: &mut SessionContext<'_>, input: &mut Input) -> Step {
+        let Some(end) = input.bytes().iter().position(|&b| b == b'\n') else {
+            return Step::Read;
+        };
+        input.consume(end + 1);
+        Step::Park {
+            until: Some(std::time::Instant::now() + PARKED),
+        }
+    }
+
+    fn on_timeout(&mut self, cx: &mut SessionContext<'_>, _: net_io::TimeoutKind) -> Step {
+        let _ = cx.output().push(b"done\n");
+        Step::Write
+    }
+}
+
+fn parks_server(driver: net_io::DriverKind) -> net_io::Server {
+    let server = net_io::ServerBuilder::new()
+        .listener(net_io::ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(driver)
+        .workers(1)
+        .sessions(|_: &ConnectionInfo| Parks)
+        .gate(net_io::AllowAll)
+        .build()
+        .expect("build");
+    server.open_door().expect("open");
+    server
+}
+
+/// A peek that finds the connection failed closes a parked connection with the
+/// reset's reason, on each driver.
+#[test]
+fn test_a_failed_peek_closes_a_parked_connection() {
+    for &driver in common::DRIVERS {
+        let _shim = Shim::take();
+        let server = parks_server(driver);
+        let mut c = client(addr(&server));
+        c.write_all(b"a\n").expect("send");
+        std::thread::sleep(Duration::from_millis(100));
+        program(Op::Peek, 0, 1, Fault::Kind(ErrorKind::ConnectionReset));
+        c.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        assert!(
+            eventually(PARKED / 2, || server
+                .stats()
+                .closed_for(CloseReason::PeerReset)
+                == 1),
+            "{driver:?}"
+        );
+    }
+}
+
+/// Bytes a client sends during a park cannot spin the worker: at most one peek for
+/// the whole park, however many writes arrive (D-250; none where the wait ignores
+/// bytes: Linux, and the epoll and kqueue reactor).
+#[test]
+fn test_bytes_during_a_park_do_not_spin_the_worker() {
+    use net_io::__shim::{counted, start_counting, stop_counting};
+    for &driver in common::DRIVERS {
+        let _shim = Shim::take();
+        let server = parks_server(driver);
+        let mut c = client(addr(&server));
+        c.write_all(b"a\n").expect("send");
+        std::thread::sleep(Duration::from_millis(100));
+        start_counting();
+        for _ in 0..40 {
+            c.write_all(b"x").expect("send");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let peeks = counted(Op::Peek);
+        stop_counting();
+        assert!(peeks <= 1, "{driver:?}: {peeks} peeks for 40 writes");
+        let mut b = [0u8; 5];
+        c.read_exact(&mut b).expect("answer");
+        assert_eq!(&b, b"done\n", "{driver:?}");
+    }
+}

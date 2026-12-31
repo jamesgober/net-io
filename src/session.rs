@@ -87,6 +87,24 @@ pub trait Session: Send + 'static {
         Step::Close
     }
 
+    /// The peer sent FIN while the connection was parked ([`Step::Park`]), once per
+    /// connection. Nothing was read: bytes the peer sent before its FIN are still
+    /// unread, and the next `Read` delivers them first, then the end of stream and
+    /// [`Session::on_peer_closed`].
+    ///
+    /// [`ParkedFin::KeepParking`] (the default) goes on with the park and its
+    /// deadline, as before `0.8.14`: a half-closed peer may still wait for its
+    /// answer. [`ParkedFin::Next`] runs that step instead; `Park { until: None }`
+    /// there means the park timeout from now, as everywhere else.
+    ///
+    /// A reset during a park is not reported here: the connection closes with
+    /// `CloseReason::Io`. Where a FIN is not seen until the park ends, see
+    /// [`ParkedFin`].
+    fn on_peer_closed_while_parked(&mut self, cx: &mut SessionContext<'_>) -> ParkedFin {
+        let _ = cx;
+        ParkedFin::KeepParking
+    }
+
     /// The gate denied a write and no byte of the current response has left:
     /// write the protocol's refusal for `code` into `output`.
     fn on_denied(&mut self, code: u16, output: &mut Output) {
@@ -174,6 +192,30 @@ pub enum Step {
     Close,
     /// RST now.
     Abort,
+}
+
+/// What a parked connection does when its peer sends FIN
+/// ([`Session::on_peer_closed_while_parked`]).
+///
+/// A FIN is seen during a park on Linux (both drivers) and on the macOS and
+/// FreeBSD reactor, also when it comes behind bytes the peer sent during the park.
+/// On the Windows reactor and on the blocking driver off Linux, a FIN (or reset)
+/// that comes with or after bytes sent during the park is seen only when the
+/// connection reads again; the bytes and the close are still delivered in order.
+///
+/// ```
+/// assert_eq!(net_io::ParkedFin::default(), net_io::ParkedFin::KeepParking);
+/// let next = net_io::ParkedFin::Next(net_io::Step::Close);
+/// assert_ne!(next, net_io::ParkedFin::KeepParking);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ParkedFin {
+    /// Go on with the park, deadline unchanged.
+    #[default]
+    KeepParking,
+    /// End the park and run this step.
+    Next(Step),
 }
 
 /// Which deadlines run.

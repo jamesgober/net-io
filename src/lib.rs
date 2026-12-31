@@ -211,7 +211,8 @@ pub use server::{
     Placement, Server, ServerBuilder, ServerHandle, Sessions, Stats, WakeSignal, Workload,
 };
 pub use session::{
-    Input, Output, OutputFull, Phase, Session, SessionContext, SessionFactory, Step, SwapError,
+    Input, Output, OutputFull, ParkedFin, Phase, Session, SessionContext, SessionFactory, Step,
+    SwapError,
 };
 pub use tcp::{ConnectOptions, Drained, Health, ListenerInfo, TcpConnection, TcpListener};
 pub use time::{Clock, ManualClock, MonotonicClock, monotonic_micros};

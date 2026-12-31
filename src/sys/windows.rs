@@ -920,6 +920,19 @@ pub(crate) fn recv(stream: &super::Stream, buf: &mut [u8]) -> io::Result<usize> 
     })
 }
 
+/// One byte peeked, never consumed, on a non-blocking socket: `Ok(0)` is the peer's
+/// FIN with nothing queued before it, `Ok(1)` bytes queued, `WouldBlock` nothing yet,
+/// any other error the connection's failure (a reset). A pipe cannot be peeked
+/// here: `Unsupported`.
+pub(crate) fn peek_one(stream: &super::Stream) -> io::Result<usize> {
+    #[cfg(any(test, net_io_shim))]
+    super::shim::check(super::shim::Op::Peek)?;
+    match stream.tcp() {
+        Some(s) => retry_interrupted(|| s.peek(&mut [0u8; 1])),
+        None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
 /// Not used on Windows: waits carry the timeout instead.
 pub(crate) fn set_recv_timeout(
     _stream: &super::Stream,
@@ -1271,7 +1284,7 @@ pub(crate) fn wait(
     #[cfg(any(test, net_io_shim))]
     super::shim::check(super::shim::Op::Wait)?;
     let events = match interest {
-        Interest::Read => c::POLLRDNORM,
+        Interest::Read | Interest::Hangup => c::POLLRDNORM,
         Interest::Write => c::POLLWRNORM,
     };
     let mut fds = [

@@ -38,12 +38,14 @@ use crate::info::{ConnectionInfo, Lane, Origin, Transport};
 #[cfg(any(feature = "proxy", feature = "tls"))]
 use crate::limits::SizeClass;
 use crate::limits::{Effective, Limits};
-use crate::link::{ClockRef, Got, Link, WakeSource};
+use crate::link::{ClockRef, Got, Link, ParkSaw, WakeSource};
 #[cfg(all(unix, feature = "local"))]
 use crate::local::UnixListener;
 use crate::opts::{ListenOptions, TcpOptions};
 use crate::proxy::{ProxyFacts, ProxyMode, ProxyVersions};
-use crate::session::{Input, Output, Phase, Session, SessionContext, SessionFactory, Step};
+use crate::session::{
+    Input, Output, ParkedFin, Phase, Session, SessionContext, SessionFactory, Step,
+};
 use crate::sys::{self, AsSock, Interest, KillSlot, Wake};
 use crate::tcp::{ListenerInfo, TcpConnection, TcpListener};
 use crate::time::Clock;
@@ -3809,6 +3811,18 @@ fn drive<G: Gate, S: Session>(
                 Err(reason) => return reason,
             },
             Step::Park { until } => match park(w, link, until) {
+                Parked::Fin(deadline) => {
+                    match call(w, link, s, |s, cx| s.on_peer_closed_while_parked(cx)).0 {
+                        Some(ParkedFin::Next(next)) => step = next,
+                        // Keep parking, to the same deadline.
+                        Some(_) => {
+                            step = Step::Park {
+                                until: Some(deadline),
+                            };
+                        }
+                        None => return CloseReason::SessionPanicked,
+                    }
+                }
                 Parked::Wake(token, value) => {
                     match call(w, link, s, |s, cx| s.on_wake(cx, token, value)).0 {
                         Some(next) => step = next,
@@ -3972,6 +3986,8 @@ fn flush<G: Gate, S: Session>(
 }
 
 enum Parked {
+    /// The peer sent FIN (reported once); the park's deadline.
+    Fin(Instant),
     Wake(u32, u64),
     Timeout,
     Closed(CloseReason),
@@ -4002,6 +4018,10 @@ fn take_post<G: Gate>(w: &Worker<G>, link: &Link) -> Option<(u32, u64)> {
 
 fn park<G: Gate>(w: &mut Worker<G>, link: &mut Link, until: Option<Instant>) -> Parked {
     let deadline = until.unwrap_or_else(|| link.now() + link.limits.park_timeout);
+    // The socket is watched for the peer's FIN or a reset, never read (D-250). A post
+    // or a kill that lands after the checks below leaves its datagram in the wake
+    // channel, so the wait returns at once.
+    let mut watch = link.park_watches();
     loop {
         if let Some((token, value)) = take_post(w, link) {
             return Parked::Wake(token, value);
@@ -4016,7 +4036,14 @@ fn park<G: Gate>(w: &mut Worker<G>, link: &mut Link, until: Option<Instant>) -> 
         if now >= deadline {
             return Parked::Timeout;
         }
-        std::thread::park_timeout(deadline - now);
+        match link.park_wait(&mut watch, deadline - now) {
+            ParkSaw::Nothing => {}
+            ParkSaw::Fin => {
+                link.park_fin = true;
+                return Parked::Fin(deadline);
+            }
+            ParkSaw::Failed(reason) => return Parked::Closed(reason),
+        }
     }
 }
 
