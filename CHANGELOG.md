@@ -11,7 +11,12 @@
 
 ## [Unreleased]
 
-## [0.8.13] - 2026-12-11
+## [0.8.13] - 2026-12-31
+
+On Linux the blocking driver now installs a signal handler by default, on the
+highest realtime signal that has no handler. A program that uses that signal
+itself should turn this off with `ServerBuilder::wake_signal(WakeSignal::Off)`
+or give net-io another one with `WakeSignal::Number(n)`.
 
 The blocking driver on Linux no longer waits before each receive between
 requests. Additive: every 0.8 program builds unchanged.
