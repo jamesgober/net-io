@@ -468,6 +468,44 @@ pub enum Placement {
     Explicit(Vec<usize>),
 }
 
+/// How a blocking worker on Linux is woken while it receives between requests
+/// (`ServerBuilder::wake_signal`, decision D-248).
+///
+/// A blocking worker that waits for the next request, or for a post from another
+/// thread, must be reachable by a drain and a post. Before `0.8.13` it called
+/// `poll` on the socket and its wake channel before every such receive: about
+/// 2 us per request. With a signal it receives at once, and a wake that finds it
+/// inside the receive ends it with a signal to that thread.
+///
+/// The signal is a realtime one (`SIGRTMIN` to `SIGRTMAX`). net-io installs a
+/// handler that does nothing, with `SA_RESTART`, process-wide, and only on a
+/// signal whose disposition is still the default; it never replaces a handler.
+/// A program that uses realtime signals itself picks `Number` for one it leaves
+/// to net-io, or `Off`. A program that installs its own handler on net-io's signal
+/// after the server starts takes it over: kicks then run its handler. A session
+/// must not block the signal on its worker thread, or a kicked receive runs until
+/// its timeout. Other systems, and the reactor driver, never use one.
+///
+/// ```
+/// use net_io::{ServerBuilder, WakeSignal};
+/// let b = ServerBuilder::new().wake_signal(WakeSignal::Off);
+/// # let _ = b;
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakeSignal {
+    /// The highest realtime signal with no handler, or the one net-io already
+    /// holds; with none free, a `poll` before each receive.
+    #[default]
+    Auto,
+    /// This realtime signal. The build fails with `InvalidConfig` if it is
+    /// outside `SIGRTMIN..=SIGRTMAX` (`TooSmall` or `TooLarge`) or has another
+    /// handler (`InUse`).
+    Number(i32),
+    /// No signal: a `poll` before each such receive, as before `0.8.13`.
+    Off,
+}
+
 /// What `ServerBuilder::sessions` produces; programs never name it.
 #[derive(Debug)]
 pub struct Sessions<F> {
@@ -556,6 +594,7 @@ pub struct ServerBuilder<W = NoWork, G = NoGate, S = NoopSink, T = NoTls> {
     clock: Option<Arc<dyn Clock>>,
     trusted: Option<Arc<TrustedProxies>>,
     placement: Placement,
+    wake_signal: WakeSignal,
     #[cfg(feature = "udp")]
     udp: Option<Arc<dyn crate::udp::UdpSessionFactory>>,
 }
@@ -577,6 +616,7 @@ impl ServerBuilder {
             clock: None,
             trusted: None,
             placement: Placement::Off,
+            wake_signal: WakeSignal::Auto,
             #[cfg(feature = "udp")]
             udp: None,
         }
@@ -608,6 +648,7 @@ impl<W, G, S, T> ServerBuilder<W, G, S, T> {
             clock,
             trusted,
             placement,
+            wake_signal,
             #[cfg(feature = "udp")]
             udp,
         } = self;
@@ -626,6 +667,7 @@ impl<W, G, S, T> ServerBuilder<W, G, S, T> {
             clock,
             trusted,
             placement,
+            wake_signal,
             #[cfg(feature = "udp")]
             udp,
         }
@@ -647,6 +689,13 @@ impl<W, G, S, T> ServerBuilder<W, G, S, T> {
     /// The driver (default `Auto`).
     pub fn driver(mut self, kind: DriverKind) -> Self {
         self.driver = kind;
+        self
+    }
+
+    /// How blocking workers on Linux are woken while they receive (default
+    /// `Auto`): see [`WakeSignal`]. Ignored by the reactor and on other systems.
+    pub fn wake_signal(mut self, signal: WakeSignal) -> Self {
+        self.wake_signal = signal;
         self
     }
 
@@ -931,7 +980,13 @@ where
         } else {
             None
         };
+        let wake_signal = if driver == DriverKind::Blocking {
+            claim_wake_signal(self.wake_signal)?
+        } else {
+            None
+        };
         engine::start(engine::Config {
+            wake_signal,
             tls,
             trusted: self.trusted,
             listeners,
@@ -1006,6 +1061,28 @@ fn reactor_default_cap(workers: u16) -> u32 {
         }
         None => wanted,
     }
+}
+
+/// The signal blocking workers are kicked with, or `None` for a `poll` (D-248).
+fn claim_wake_signal(choice: WakeSignal) -> Result<Option<i32>, NetError> {
+    use crate::sys::KickRefused;
+    let want = match choice {
+        WakeSignal::Off => return Ok(None),
+        WakeSignal::Auto => None,
+        WakeSignal::Number(n) => Some(n),
+    };
+    crate::sys::kick_os::claim(want).map_err(|refused| {
+        let reason = match refused {
+            KickRefused::TooSmall(min) => ConfigReason::TooSmall {
+                min: u64::try_from(min).unwrap_or(0),
+            },
+            KickRefused::TooLarge(max) => ConfigReason::TooLarge {
+                max: u64::try_from(max).unwrap_or(0),
+            },
+            KickRefused::InUse => ConfigReason::InUse,
+        };
+        invalid("wake_signal", reason)
+    })
 }
 
 fn invalid(field: &'static str, reason: ConfigReason) -> NetError {
@@ -1336,6 +1413,14 @@ impl Server {
     pub fn listeners(&self) -> &[ListenerInfo] {
         &self.listeners
     }
+
+    /// The realtime signal this server's blocking workers are woken with while they
+    /// receive ([`WakeSignal`]), or `None` when they `poll` first (the reactor,
+    /// other systems, `WakeSignal::Off`, or no free signal).
+    #[must_use]
+    pub fn wake_signal(&self) -> Option<i32> {
+        self.shared.wake_signal
+    }
 }
 
 impl Drop for Server {
@@ -1421,6 +1506,14 @@ impl ServerHandle {
     /// Interrupts every worker's and acceptor's wait so a control-line change is seen at once.
     pub fn wake_all(&self) {
         self.shared.wake_all();
+    }
+
+    /// The realtime signal this server's blocking workers are woken with while they
+    /// receive ([`WakeSignal`]), or `None` when they `poll` first (the reactor,
+    /// other systems, `WakeSignal::Off`, or no free signal).
+    #[must_use]
+    pub fn wake_signal(&self) -> Option<i32> {
+        self.shared.wake_signal
     }
 
     /// The completion queue of `worker`.

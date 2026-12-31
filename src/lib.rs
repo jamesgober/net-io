@@ -208,7 +208,7 @@ pub use retry::Backoff;
 pub use server::UdpOnly;
 pub use server::{
     AdoptSpec, BlockingHandler, BuildFailed, DoorState, DrainReport, ListenerSpec, NoGate, NoWork,
-    Placement, Server, ServerBuilder, ServerHandle, Sessions, Stats, Workload,
+    Placement, Server, ServerBuilder, ServerHandle, Sessions, Stats, WakeSignal, Workload,
 };
 pub use session::{
     Input, Output, OutputFull, Phase, Session, SessionContext, SessionFactory, Step, SwapError,

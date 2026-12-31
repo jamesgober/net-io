@@ -1016,6 +1016,13 @@ pub enum ConfigReason {
     /// );
     /// ```
     InsecureDirectory,
+    /// Someone else already holds it (a signal with another handler).
+    ///
+    /// ```
+    /// use net_io::ConfigReason;
+    /// assert_eq!(ConfigReason::InUse.to_string(), "already in use by someone else");
+    /// ```
+    InUse,
 }
 
 impl fmt::Display for ConfigReason {
@@ -1046,6 +1053,7 @@ impl fmt::Display for ConfigReason {
             ConfigReason::InsecureDirectory => {
                 f.write_str("the socket's directory is writable by other users and not sticky")
             }
+            ConfigReason::InUse => f.write_str("already in use by someone else"),
         }
     }
 }

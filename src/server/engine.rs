@@ -130,6 +130,8 @@ fn take_slot(counter: &AtomicU32, cap: u32) -> bool {
 }
 
 pub(crate) struct Config<W, G, S> {
+    /// The signal blocking workers are kicked with (D-248), if any.
+    pub wake_signal: Option<i32>,
     pub tls: Option<Arc<dyn ErasedAcceptor>>,
     pub trusted: Option<Arc<TrustedProxies>>,
     pub listeners: Vec<ListenerSpec>,
@@ -329,6 +331,8 @@ impl Layout {
 
 pub(crate) struct Shared {
     layout: Layout,
+    /// The signal blocking workers are kicked with (D-248), if any.
+    pub(crate) wake_signal: Option<i32>,
     /// Adaptive deadlines, when set.
     pressure: Option<crate::limits::Pressure>,
     /// Open connections passed `pressure.high` and have not yet fallen below `low`.
@@ -1969,7 +1973,12 @@ where
                 source: e,
             })?
             .into_iter()
-            .map(|w| Some(Arc::new(w)))
+            .map(|w| {
+                if let Some(signo) = cfg.wake_signal {
+                    w.enable_kick(signo);
+                }
+                Some(Arc::new(w))
+            })
             .collect()
     };
     #[cfg(feature = "reactor")]
@@ -1986,6 +1995,7 @@ where
     let next_listener = u32::try_from(infos.len()).unwrap_or(u32::MAX);
     let shared = Arc::new_cyclic(|weak: &Weak<Shared>| Shared {
         layout: layout.clone(),
+        wake_signal: cfg.wake_signal,
         pressure: limits.pressure,
         pressured: AtomicBool::new(false),
         #[cfg(feature = "udp")]

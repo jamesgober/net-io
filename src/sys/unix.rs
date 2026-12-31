@@ -1621,6 +1621,16 @@ pub(crate) fn send_file(
     without_sigpipe(once)
 }
 
+/// Unblocks `sig` on the calling thread (a kicked worker, D-248: a thread inherits
+/// its creator's mask, and a blocked kick would never end the receive).
+#[cfg(all(target_os = "linux", not(net_io_loom)))]
+pub(crate) fn unblock_signal(sig: c_int) {
+    let set = SigSet::only(sig);
+    // SAFETY: `set` is live and laid out as the C library's `sigset_t`;
+    // pthread_sigmask(3) changes only the calling thread's mask.
+    let _ = unsafe { pthread_sigmask(c::SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) };
+}
+
 /// Runs `send`, a write to a socket that cannot take `MSG_NOSIGNAL` (Linux
 /// `sendfile`), so that it raises no SIGPIPE whatever the process's disposition
 /// (FR-63). SIGPIPE is blocked on this thread for the call, and one the call raised
@@ -2796,6 +2806,8 @@ pub(crate) struct Wake {
     tx: UnixDatagram,
     rx: UnixDatagram,
     thread: std::sync::OnceLock<std::thread::Thread>,
+    /// A blocking worker's kick out of its receive (D-248), when kicks are on.
+    kick: super::Kick,
 }
 
 impl Wake {
@@ -2807,6 +2819,7 @@ impl Wake {
             tx,
             rx,
             thread: std::sync::OnceLock::new(),
+            kick: super::Kick::new(),
         })
     }
 
@@ -2827,11 +2840,30 @@ impl Wake {
         if let Some(t) = self.thread.get() {
             t.unpark();
         }
+        if self.kick.signo().is_some() {
+            self.kick.wake(&super::kick_os::Os);
+        }
+    }
+
+    /// The kick of the worker that waits on this channel, when kicks are on.
+    pub(crate) fn kick(&self) -> Option<&super::Kick> {
+        self.kick.signo().map(|_| &self.kick)
+    }
+
+    /// Turns kicks on for the worker that waits on this channel.
+    pub(crate) fn enable_kick(&self, signo: i32) {
+        self.kick.enable(signo);
     }
 
     fn drain(&self) {
         let mut buf = [0u8; 64];
         while matches!(self.rx.recv(&mut buf), Ok(n) if n > 0) {}
+    }
+
+    /// Consumes wakes a kicked worker heard through its kick (D-248), so a later
+    /// `poll` on this channel does not see them again.
+    pub(crate) fn clear(&self) {
+        self.drain();
     }
 }
 

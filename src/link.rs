@@ -1295,61 +1295,71 @@ impl Link {
         // through its wake channel and the owner decides; a drain that shut the read
         // side could cut short a request whose first bytes it saw too late (D-178).
         let linux_idle = !sys::WAIT_BEFORE_RECV && self.phase == Phase::Idle;
-        if sys::WAIT_BEFORE_RECV || self.wakeable.get() || linux_idle {
-            if !self.likely_more || linux_idle {
+        let waits = sys::WAIT_BEFORE_RECV || self.wakeable.get() || linux_idle;
+        let mut kicked: Option<Arc<Wake>> = None;
+        // A kicking worker that heard a wake and receives the input waiting.
+        let mut unarmed_kick = false;
+        if waits && (!self.likely_more || linux_idle) {
+            if let Some(wake) = self.kick_wake() {
+                // A worker on Linux with kicks on (D-248): no wait. The receive
+                // blocks, and a wake that finds it there ends it with a signal.
+                if let Some(kick) = wake.kick() {
+                    if let Some(signo) = kick.signo() {
+                        sys::kick_os::unblock(signo);
+                    }
+                    kick.set_thread(sys::kick_os::this_thread());
+                    if kick.arm(sys::kick_os::fd_of(self.stream.sock()), &sys::kick_os::Os) {
+                        kicked = Some(wake);
+                    } else {
+                        // The wake's datagram is not needed: the count carried it.
+                        wake.clear();
+                        if let Some(r) = self.heard_wake() {
+                            return Some(r);
+                        }
+                        // Drained with input waiting: received below, unarmed.
+                    }
+                }
+                unarmed_kick = kicked.is_none();
+            } else {
                 match self.wait(Interest::Read, timeout) {
                     Ok(Ready::TimedOut) => return None,
                     Ok(Ready::Woken) => {
-                        if let Err(e) = self.check_terminal() {
-                            return Some(Err(e));
+                        if let Some(r) = self.heard_wake() {
+                            return Some(r);
                         }
-                        // A drain closes a connection between exchanges, not one whose
-                        // next request already arrived: that one is read and answered,
-                        // and the drain closes it after (serve-net's drain race).
-                        if !self.slot.drained() {
-                            return Some(Ok(Got::Woken));
-                        }
-                        if self.phase != Phase::Idle {
-                            // Marked while it was leaving its wait: a later pass marks
-                            // it again at its next one.
-                            self.slot.undrain();
-                            return Some(Ok(Got::Woken));
-                        }
-                        if !self.slot.shed() && self.awaits_first_request() {
-                            // Fresh: a later pass of the drain marks it again.
-                            self.slot.undrain();
-                            return Some(Ok(Got::Woken));
-                        }
-                        if !self.input_waiting() {
-                            if self.drains & DRAIN_HOOK != 0 {
-                                // The session hears it (`on_drain`) and decides.
-                                self.slot.undrain();
-                                self.drains |= DRAIN_REACHED;
-                                return Some(Ok(Got::Woken));
-                            }
-                            return Some(Err(self.fail(CloseReason::Drained, NetError::Closed)));
-                        }
-                        self.slot.undrain();
                     }
                     Ok(Ready::Socket) => {}
                     Err(e) => return Some(Err(self.os_error("wait", e))),
                 }
             }
-        } else {
-            let want = Some(timeout);
-            let tick = self.limits.tick;
-            let stale = match (self.recv_timeout_set, want) {
-                (Some(set), Some(w)) => set.abs_diff(w) > tick,
-                _ => true,
-            };
-            if stale {
-                if let Err(e) = sys::set_recv_timeout(&self.stream, want) {
-                    return Some(Err(self.os_error("setsockopt", e)));
+        }
+        if !waits || kicked.is_some() || unarmed_kick {
+            if let Err(e) = self.set_recv_timeout(timeout) {
+                if let Some(kick) = kicked.as_deref().and_then(Wake::kick) {
+                    kick.disarm(&sys::kick_os::Os);
                 }
-                self.recv_timeout_set = want;
+                return Some(Err(e));
             }
         }
-        match recv(&self.stream, buf) {
+        let mut got = recv(&self.stream, buf);
+        if let Some(kick) = kicked.as_deref().and_then(Wake::kick) {
+            if kick.disarm(&sys::kick_os::Os)
+                && matches!(&got, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            {
+                // The kick ended the receive: the wake is handled here. A kick that
+                // came with data is reported at the next arming.
+                kick.handled();
+                if let Some(w) = &kicked {
+                    w.clear();
+                }
+                if let Some(r) = self.heard_wake() {
+                    return Some(r);
+                }
+                // Drained with input waiting: take it, unarmed (it does not block).
+                got = recv(&self.stream, buf);
+            }
+        }
+        match got {
             Ok(0) => {
                 // A kill or a drain shuts the read side, which also reads as 0.
                 if let Err(e) = self.check_terminal() {
@@ -1383,6 +1393,66 @@ impl Link {
             }
             Err(e) => Some(Err(self.os_error("recv", e))),
         }
+    }
+
+    /// The wake channel of this connection's worker, when it kicks (D-248).
+    fn kick_wake(&self) -> Option<Arc<Wake>> {
+        match &self.wake {
+            WakeSource::Fixed(w) if w.kick().is_some() => Some(w.clone()),
+            _ => None,
+        }
+    }
+
+    /// `SO_RCVTIMEO` for the next receive, set only when it moved by more than a tick.
+    fn set_recv_timeout(&mut self, timeout: Duration) -> Result<(), NetError> {
+        let want = Some(timeout);
+        let tick = self.limits.tick;
+        let stale = match (self.recv_timeout_set, want) {
+            (Some(set), Some(w)) => set.abs_diff(w) > tick,
+            _ => true,
+        };
+        if stale {
+            if let Err(e) = sys::set_recv_timeout(&self.stream, want) {
+                return Err(self.os_error("setsockopt", e));
+            }
+            self.recv_timeout_set = want;
+        }
+        Ok(())
+    }
+
+    /// What a wake means to a connection waiting to receive: `None` receives next.
+    fn heard_wake(&mut self) -> Option<Result<Got, NetError>> {
+        if let Err(e) = self.check_terminal() {
+            return Some(Err(e));
+        }
+        // A drain closes a connection between exchanges, not one whose
+        // next request already arrived: that one is read and answered,
+        // and the drain closes it after (serve-net's drain race).
+        if !self.slot.drained() {
+            return Some(Ok(Got::Woken));
+        }
+        if self.phase != Phase::Idle {
+            // Marked while it was leaving its wait: a later pass marks
+            // it again at its next one.
+            self.slot.undrain();
+            return Some(Ok(Got::Woken));
+        }
+        if !self.slot.shed() && self.awaits_first_request() {
+            // Fresh: a later pass of the drain marks it again.
+            self.slot.undrain();
+            return Some(Ok(Got::Woken));
+        }
+        if !self.input_waiting() {
+            if self.drains & DRAIN_HOOK != 0 {
+                // The session hears it (`on_drain`) and decides.
+                self.slot.undrain();
+                self.drains |= DRAIN_REACHED;
+                return Some(Ok(Got::Woken));
+            }
+            return Some(Err(self.fail(CloseReason::Drained, NetError::Closed)));
+        }
+        self.slot.undrain();
+        None
     }
 
     /// Asks the gate about a write of `bytes`.
