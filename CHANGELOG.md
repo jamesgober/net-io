@@ -11,6 +11,8 @@
 
 ## [Unreleased]
 
+## [0.8.14] - 2026-12-31
+
 A parked connection hears its peer's FIN and a reset, and still reads nothing.
 Additive: every 0.8 program builds and behaves as before unless it overrides the
 new hook.
@@ -992,7 +994,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.13...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.14...HEAD
+[0.8.14]: https://github.com/jamesgober/net-io/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/jamesgober/net-io/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/jamesgober/net-io/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11
