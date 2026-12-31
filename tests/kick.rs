@@ -115,16 +115,21 @@ fn test_wakes_racing_receives_are_never_lost() {
 fn test_drains_reach_idle_receivers() {
     for signal in [WakeSignal::Auto, WakeSignal::Off] {
         for round in 0..20 {
-            let (server, rx) = poster_server(signal);
+            let server = echo_server(signal, 2);
             let mut conns: Vec<_> = (0..2).map(|_| client(addr(&server))).collect();
-            for _ in 0..2 {
-                rx.recv_timeout(Duration::from_secs(5)).expect("opened");
+            // One exchange each, so both are past their first request (a drain
+            // leaves a connection that has sent nothing alone for
+            // `first_request_grace`) and between exchanges.
+            for c in &mut conns {
+                c.write_all(b"x").expect("write");
+                let mut one = [0u8; 1];
+                std::io::Read::read_exact(c, &mut one).expect("echo");
             }
             // Let both settle into their receive.
             std::thread::sleep(Duration::from_millis(20));
             let report = server.shutdown(Instant::now() + Duration::from_secs(5));
             assert!(
-                report.took < Duration::from_secs(1),
+                report.took < Duration::from_millis(500),
                 "{signal:?} round {round}: {:?}",
                 report.took
             );
@@ -237,6 +242,20 @@ fn test_the_reactor_takes_no_signal() {
 /// Echoes what it reads.
 struct Echo;
 
+fn echo_server(signal: WakeSignal, workers: u16) -> net_io::Server {
+    let server = ServerBuilder::new()
+        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .driver(DriverKind::Blocking)
+        .workers(workers)
+        .wake_signal(signal)
+        .sessions(|_: &ConnectionInfo| Echo)
+        .gate(AllowAll)
+        .build()
+        .expect("build");
+    server.open_door().expect("open");
+    server
+}
+
 impl Session for Echo {
     fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
         let taken = cx.output().push_partial(input.bytes());
@@ -252,16 +271,7 @@ impl Session for Echo {
 fn test_a_drain_racing_a_request_ends_cleanly() {
     for signal in [WakeSignal::Auto, WakeSignal::Off] {
         for round in 0..200u32 {
-            let server = ServerBuilder::new()
-                .listener(ListenerSpec::tcp("127.0.0.1:0"))
-                .driver(DriverKind::Blocking)
-                .workers(1)
-                .wake_signal(signal)
-                .sessions(|_: &ConnectionInfo| Echo)
-                .gate(AllowAll)
-                .build()
-                .expect("build");
-            server.open_door().expect("open");
+            let server = echo_server(signal, 1);
             let mut c = client(addr(&server));
             c.set_read_timeout(Some(Duration::from_secs(3)))
                 .expect("timeout");
