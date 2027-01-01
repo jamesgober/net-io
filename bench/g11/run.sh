@@ -174,6 +174,7 @@ fi
 accepted() { # target: connections accepted per process, from each log's last line
   local f out=""
   for f in /tmp/g11/logs/"$1".*; do
+    [ -e "$f" ] || continue # nginx and the variants of a target write no log of their own
     out="$out $(grep -o 'accepted [0-9]*' "$f" | tail -1 | cut -d' ' -f2)"
   done
   echo "$out"
