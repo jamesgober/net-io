@@ -2697,12 +2697,21 @@ mod layout {
             );
             assert_eq!(woken.unwrap(), i == 3, "wake {i}");
         }
-        let left = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .count();
-        assert_eq!(left, 0, "a wake left its socket file behind");
+        // Other tests in this process make wakes meanwhile, and each one's file
+        // lives for the microseconds its pairs take to connect: a file this test
+        // left behind is still there after them.
+        let left = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while left() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(left(), 0, "a wake left its socket file behind");
     }
 
     #[test]
