@@ -1,0 +1,36 @@
+name: Soak handles
+
+# Experiment: in one process, warm-up, then three soaks, counting handles by
+# type after each. Runs only on its own branch.
+on:
+  push:
+    branches: [experiment/soak-handles]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: Soak handles (${{ matrix.features }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [default, all, none]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Soak three times
+        shell: bash
+        run: |
+          case "${{ matrix.features }}" in
+            default) flags="" ;;
+            all) flags="--all-features" ;;
+            none) flags="--no-default-features" ;;
+          esac
+          cargo test $flags --test soak -- --nocapture 2>&1 | tee soak.log
+          echo "=== summary"
+          grep "^HANDLES" soak.log

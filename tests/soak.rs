@@ -735,7 +735,36 @@ fn test_soak_with_normal_and_hostile_peers() {
             && (cfg!(not(feature = "reactor")) || cfg!(net_io_force_blocking)));
     let workers: u16 = if pool { 256 } else { 4 };
     warm_up(driver, workers);
-    let (_, baseline_descriptors) = sample();
+    settle("after warm-up");
+    for round in 1..=3 {
+        soak_once(driver, workers, length, every, hostile_limit);
+        settle(&format!("after soak {round}"));
+    }
+}
+
+/// Counts the handles every 500 ms for 10 s after a server stopped and prints
+/// the last count and the lowest, with the last one by type.
+fn settle(label: &str) {
+    let mut low = u64::MAX;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        low = low.min(sample().1);
+    }
+    let last = sample().1;
+    println!("HANDLES {label}: total {last} (lowest in 10 s {low})");
+    #[cfg(windows)]
+    for (kind, n) in handles::by_type() {
+        println!("HANDLES {label}: {kind} {n}");
+    }
+}
+
+fn soak_once(
+    driver: DriverKind,
+    workers: u16,
+    length: Duration,
+    every: Duration,
+    hostile_limit: Duration,
+) {
     let recent = Recent::default();
     let limits = Limits::builder()
         .max_connections(1_500)
@@ -800,7 +829,7 @@ fn test_soak_with_normal_and_hostile_peers() {
     }
 
     let started = Instant::now();
-    let _ = START.set(started);
+    let _ = START.get_or_init(|| started);
     let mut samples: Vec<(Duration, u64, u64, u64)> = Vec::new();
     while started.elapsed() < length {
         std::thread::sleep(every.min(length.saturating_sub(started.elapsed())));
@@ -884,18 +913,115 @@ fn test_soak_with_normal_and_hostile_peers() {
         );
     }
     let _ = server.shutdown(Instant::now() + Duration::from_secs(5));
-    // Unix counts descriptors, exactly. Windows counts every kernel handle, and a run
-    // ends 15 above its warm-up whether it lasted 30 s or 150 s, with the same
-    // clients and the same server: a cost of the run's shape, not of its length.
-    // A leak per connection would be millions over a soak.
-    let slack = if cfg!(windows) { 32 } else { 8 };
-    let after = common::eventually(Duration::from_secs(10), || {
-        sample().1 <= baseline_descriptors + slack
-    });
-    assert!(
-        after,
-        "descriptors or handles: {} before the server, {} after",
-        baseline_descriptors,
-        sample().1
-    );
+}
+
+/// This process's handles by object type, from the system handle table.
+#[cfg(windows)]
+mod handles {
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Entry {
+        object: *mut c_void,
+        pid: usize,
+        handle: usize,
+        access: u32,
+        backtrace: u16,
+        type_index: u16,
+        attributes: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct UnicodeString {
+        length: u16,
+        maximum: u16,
+        buffer: *const u16,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+        fn NtQueryObject(
+            handle: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
+    const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+
+    pub fn by_type() -> BTreeMap<String, u32> {
+        let pid = std::process::id() as usize;
+        let mut len: usize = 4 << 20;
+        let buf = loop {
+            let mut buf = vec![0u64; len / 8];
+            let mut ret = 0u32;
+            // SAFETY: `buf` is live and `len` bytes long.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_EXTENDED_HANDLE_INFORMATION,
+                    buf.as_mut_ptr().cast(),
+                    len as u32,
+                    &raw mut ret,
+                )
+            };
+            if status == 0 {
+                break buf;
+            }
+            if status as u32 == STATUS_INFO_LENGTH_MISMATCH {
+                len = (ret as usize).max(len * 2) + (1 << 20);
+                continue;
+            }
+            panic!("NtQuerySystemInformation: {status:#x}");
+        };
+        let count = buf[0] as usize;
+        assert!(16 + count * size_of::<Entry>() <= buf.len() * 8);
+        // SAFETY: the count and the entries after the 16-byte header are what the
+        // call wrote, inside `buf`.
+        let entries =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().add(2).cast::<Entry>(), count) };
+        let mut per_index: BTreeMap<u16, (u32, usize)> = BTreeMap::new();
+        for e in entries.iter().filter(|e| e.pid == pid) {
+            per_index.entry(e.type_index).or_insert((0, e.handle)).0 += 1;
+        }
+        let mut out = BTreeMap::new();
+        for (index, (n, handle)) in per_index {
+            let name = type_name(handle).unwrap_or_else(|| format!("type {index}"));
+            *out.entry(name).or_insert(0) += n;
+        }
+        out
+    }
+
+    fn type_name(handle: usize) -> Option<String> {
+        let mut buf = vec![0u64; 1024];
+        let mut ret = 0u32;
+        // SAFETY: `handle` is this process's (it may have been closed since, then
+        // the call fails); `buf` is live and 8 KiB long.
+        let status = unsafe {
+            NtQueryObject(
+                handle as *mut c_void,
+                OBJECT_TYPE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &raw mut ret,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // SAFETY: the call wrote an OBJECT_TYPE_INFORMATION, which begins with the
+        // type name, into `buf`; the name's buffer points inside `buf`.
+        let name = unsafe { &*buf.as_ptr().cast::<UnicodeString>() };
+        let chars =
+            unsafe { std::slice::from_raw_parts(name.buffer, usize::from(name.length) / 2) };
+        Some(String::from_utf16_lossy(chars))
+    }
 }
