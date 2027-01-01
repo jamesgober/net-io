@@ -224,6 +224,10 @@ pub(crate) struct Link {
     /// (D-260). Cleared by a check that passes.
     rescued_in: bool,
     rescued_out: bool,
+    /// The write deadline's rescue was used; set back only by bytes that went
+    /// out, so a socket that reports room and then would block cannot spin the
+    /// wait past its deadline (D-260).
+    rescued_write: bool,
     wake: WakeSource,
     recv_timeout_set: Option<Duration>,
     pub(crate) gate: Option<Box<dyn ErasedGate>>,
@@ -420,6 +424,7 @@ impl Link {
             rate_out,
             rescued_in: false,
             rescued_out: false,
+            rescued_write: false,
             wake,
             recv_timeout_set: None,
             gate: None,
@@ -1651,7 +1656,13 @@ impl Link {
                 // stay absolute.
                 let absolute_over = self.exchange_deadline.is_some_and(|d| now >= d)
                     || self.handshake_deadline.is_some_and(|d| now >= d);
-                if !absolute_over && self.writable_now() {
+                // Once per deadline: a socket that reports room and then would
+                // block (a system's odd case; no test seam fakes a stream that
+                // does this) would otherwise return here at full speed, with no
+                // deadline left to end it. Bytes that go out (`sent`) move the
+                // deadline and set the rescue back.
+                if !absolute_over && !self.rescued_write && self.writable_now() {
+                    self.rescued_write = true;
                     return Ok(());
                 }
                 return Err(self.timed_out(TimeoutKind::Write));
@@ -1730,6 +1741,7 @@ impl Link {
         self.rate_out.record(now, n);
         if n > 0 {
             self.response_started = true;
+            self.rescued_write = false;
         }
     }
 
