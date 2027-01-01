@@ -1024,6 +1024,13 @@ impl Link {
 
     /// This connection's idle timeout from its next idle wait on (`None`: the
     /// limits' value again). At least one tick.
+    /// A dialed connection connected: its deadlines run from now, not from the
+    /// dial.
+    #[cfg(feature = "reactor")]
+    pub(crate) fn connected(&mut self) {
+        self.progress_at = self.now();
+    }
+
     pub(crate) fn set_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.idle_timeout = timeout.map_or(self.limits.idle_timeout, |t| {
             crate::time::bounded(t).max(self.limits.tick)

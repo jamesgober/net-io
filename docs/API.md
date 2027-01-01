@@ -532,6 +532,7 @@ pub enum CloseReason {
     Drained, DrainDeadline, Shed, Shutdown,
     SessionClosed, SessionError, SessionPanicked,
     Limit(LimitKind), Io(OsErrorClass),
+    DialFailed(OsErrorClass),                                // 0.8.18
 }
 impl CloseReason {
     pub fn as_str(&self) -> &'static str;   // stable snake_case name for logs: "slow_peer_in", "egress_denied"
@@ -539,7 +540,7 @@ impl CloseReason {
 }
 ```
 
-Every connection ends with exactly one `CloseReason`, delivered once to `Session::on_close`, `Gate::closed`, and the `Closed` event. P0, Tier 1, `0.3.0`. Eight bytes, `Copy`.
+Every connection ends with exactly one `CloseReason`, delivered once to `Session::on_close`, `Gate::closed`, and the `Closed` event. P0, Tier 1, `0.3.0`. Twelve bytes since `0.8.18` (eight before: `DialFailed` and `Io` each carry an `OsErrorClass`), `Copy`.
 
 Close style per reason (decision D-032): **graceful** (flush within the write deadline, FIN, then a bounded linger that reads and discards up to 64 KiB for up to 2 s so unread input does not turn into an RST that destroys the last response) for `PeerClosed`, `Idle`, `Drained`, `SessionClosed`; **abortive** (`SO_LINGER` 0, RST, kernel resources freed at once) for everything else: kills, egress denials, refusals, timeouts, slow peers, limits, the drain deadline, PROXY and TLS failures, session errors and panics.
 
@@ -570,12 +571,14 @@ Close style per reason (decision D-032): **graceful** (flush within the write de
 | `SessionPanicked` | the session panicked (unwind builds) |
 | `Limit(which)` | a per-connection bound was hit (for example a full read buffer that the session never consumes) |
 | `Io(class)` | the OS reported an error not covered above |
+| `DialFailed(class)` | a dialed connection did not connect: `Refused`, `Unreachable`, `Reset`, or `TimedOut` when its `DialSpec::timeout` passed (`0.8.18`, D-256). Its session's `on_close` is the only hook that ran |
 
 ### `RefusalCause`, `LimitKind`, `TimeoutKind`, `KillReason`, `Direction`, `OsErrorClass`
 
 ```rust
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RefusalCause { GlobalCap, ListenerCap, SourceCap, LaneReserve, Gate(u16), Session, Busy, DoorClosed, Shed, Lockdown, Credentials }
+pub enum RefusalCause { GlobalCap, ListenerCap, SourceCap, LaneReserve, Gate(u16), Session, Busy, DoorClosed, Shed, Lockdown, Credentials,
+    DialCap(u32) }                                                                          // DialCap 0.8.18
 
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LimitKind {
@@ -596,7 +599,7 @@ pub enum Direction { In, Out }
 pub enum OsErrorClass { Reset, Aborted, TimedOut, Refused, Unreachable, FileTruncated, Other(i32) }
 ```
 
-P0, Tier 2, `0.3.0`. `RefusalCause::Gate(code)` carries the gate's refusal code; `Session` means the session factory refused; `Busy` means every worker of the blocking driver had a connection or one waiting for it (D-067). `OsErrorClass` carries the OS error number, never message text, so it is `Copy` and fits in events.
+P0, Tier 2, `0.3.0`. `RefusalCause::Gate(code)` carries the gate's refusal code; `Session` means the session factory refused; `Busy` means every worker of the blocking driver had a connection or one waiting for it (D-067). `DialCap(max)` (`0.8.18`, D-256) refuses a dial at `Limits::max_dialed`, which it carries; its `NetError::Refused` text says what to do: "dial refused: max_dialed is 0 (set Limits::max_dialed to allow dials)" at the default 0, "dial refused: max_dialed (N) reached" otherwise. `OsErrorClass` carries the OS error number, never message text, so it is `Copy` and fits in events.
 
 ### `ConfigReason`
 
@@ -890,6 +893,7 @@ impl Limits {
     // One getter per value; None = not set here (the driver's default applies):
     pub fn max_connections(&self) -> Option<u32>;
     pub fn max_per_listener(&self) -> Option<u32>;
+    pub fn max_dialed(&self) -> Option<u32>;                     // 0.8.18
     pub fn max_per_source(&self) -> Option<(u32, PrefixPolicy)>;
     pub fn backlog(&self) -> Option<u32>;
     pub fn accept_batch(&self) -> Option<u16>;
@@ -929,6 +933,7 @@ pub struct LimitsBuilder { /* ... */ }
 impl LimitsBuilder {
     pub fn max_connections(self, n: u32) -> Self;
     pub fn max_per_listener(self, n: u32) -> Self;
+    pub fn max_dialed(self, n: u32) -> Self;                     // 0.8.18
     pub fn max_per_source(self, n: u32, policy: PrefixPolicy) -> Self;
     pub fn backlog(self, n: u32) -> Self;
     pub fn accept_batch(self, n: u16) -> Self;
@@ -999,6 +1004,7 @@ assert!(Limits::builder().max_connections(100).build().is_ok()); // max_per_sour
 |---|---|---|---|---|
 | `max_connections` | 10,000 | `workers` (128) | descriptor and memory exhaustion | fits the default `RLIMIT_NOFILE` of many servers (65,536 hard) with room for files; blocking: one connection per worker |
 | `max_per_listener` | follows `max_connections` | same | one listener starving others | equal by default; lower it for admin listeners |
+| `max_dialed` (`0.8.18`) | 0 | 0 (the blocking pool refuses dials) | a run of dials exhausting descriptors; clients starving upstream dials and the reverse | off until sized: a server that never dials reserves nothing. A cap of its own, apart from `max_connections`, counted in the descriptor check (D-256) |
 | `max_per_source` | 256 per IPv4 /32 or IPv6 /64, at most `max_connections` | 16, at most `max_connections` | one host taking every slot | browsers open 6 to 10 connections per host; 256 leaves room for NAT; blocking pools are small. Counted per listener (each listener applies its own value, D-085), over every open connection including one finishing a graceful close, so a client at the cap that reconnects at once can be refused until its last connection is closed; a load test from one host needs a higher cap |
 | `backlog` | 1,024 | 1,024 | SYN bursts overflowing the accept queue | Linux caps it at `somaxconn` (4,096 since 5.4, 128 before) |
 | `accept_batch` | 64 | 16 | one listener starving other work | bounds accept work per wake-up |
@@ -1538,13 +1544,14 @@ impl SessionContext<'_> {
     pub fn kill_handle(&self) -> KillHandle;
     pub fn completer(&self) -> Completer;                  // this worker's completion queue
     pub fn worker(&self) -> WorkerId;
+    pub fn dial(&mut self, spec: DialSpec, session: impl Session) -> Result<ConnectionId, NetError>; // 0.8.18
     pub fn buffers(&mut self) -> &mut BufferPool;          // this worker's pool
     pub fn release(&mut self, buffer: Buffer);             // return a buffer taken by Input::swap (wiped)
     pub fn grow_input(&mut self, class: SizeClass) -> Result<(), NetError>;
 }
 ```
 
-Everything a session may touch, scoped to one call. `pressure` is the fraction of busy workers (blocking driver) or of `max_connections` in use (reactor); a protocol layer uses it to stop offering keep-alive above about 0.9. `grow_input` moves the unconsumed input into a larger buffer, up to the maximum read class (`LimitsBuilder::read_class`); above it the error is `Limit { which: ReadBuffer }`. `set_idle_timeout` overrides the idle timeout for this connection only (for example 2 s of keep-alive while the pool is over 75% busy), raised to at least one tick; `None` restores the listener's limit (D-081). Each method costs under 5 ns [est.]. P0 (`pressure`, `grow_input`, `set_idle_timeout` P1), Tier 3, `0.3.0`.
+Everything a session may touch, scoped to one call. `pressure` is the fraction of busy workers (blocking driver) or of `max_connections` in use (reactor); a protocol layer uses it to stop offering keep-alive above about 0.9. `grow_input` moves the unconsumed input into a larger buffer, up to the maximum read class (`LimitsBuilder::read_class`); above it the error is `Limit { which: ReadBuffer }`. `dial` (`0.8.18`, D-256) opens an outgoing connection on this worker (or the one `spec` names); see [`DialSpec`](#dialspec). `set_idle_timeout` overrides the idle timeout for this connection only (for example 2 s of keep-alive while the pool is over 75% busy), raised to at least one tick; `None` restores the listener's limit (D-081). Each method costs under 5 ns [est.]. P0 (`pressure`, `grow_input`, `set_idle_timeout` P1), Tier 3, `0.3.0`.
 
 ### `Input`
 
@@ -1805,6 +1812,7 @@ pub struct ServerHandle { /* shared door, control, worker queues */ }
 impl ServerHandle {
     pub fn kill(&self, id: ConnectionId, reason: KillReason) -> bool;
     pub fn adopt(&self, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError>; // 0.8.17
+    pub fn dial(&self, spec: DialSpec, session: impl Session) -> Result<ConnectionId, NetError>; // 0.8.18
     pub fn close_after_flush(&self, id: ConnectionId, reason: KillReason, within: Duration) -> bool; // 0.8.0
     pub fn close_door(&self);
     pub fn request_stop(&self);
@@ -1833,6 +1841,26 @@ println!("drained: {} graceful, {} killed in {:?}", report.graceful, report.kill
 # Ok::<(), net_io::NetError>(())
 ```
 
+### `DialSpec`
+
+```rust
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialSpec { /* address, worker, timeout, idle */ }
+impl DialSpec {
+    pub fn tcp(addr: SocketAddr) -> Self;             // addresses only: no name lookup on a worker
+    pub fn worker(self, worker: WorkerId) -> Self;    // default: the caller's worker (cx.dial), the least loaded (ServerHandle::dial)
+    pub fn timeout(self, timeout: Duration) -> Self;  // the connect, on the worker's timer wheel; default 10 s; zero refused
+    pub fn idle(self, idle: Duration) -> Self;        // the idle timeout once connected; default the server's; zero refused
+}
+```
+
+`ServerHandle::dial` and `SessionContext::dial` (P1, Tier 2, `0.8.18`, D-256) open an outgoing TCP connection that runs on a reactor worker with the caller's session, boxed once per dial. It is a connection of the server like any other: limits, gate, timers, drain, kill, events, counters. The order at dial: the arguments (a zero timeout or idle, a worker the server lacks, the blocking driver: `InvalidConfig`); then `max_dialed` (`Refused { cause: DialCap(max) }`); then the gate's `admit` with `AdmitStage::Dialed` and `info.peer` the target (`Refused { cause: Gate(code) }`; a gate that panics refuses with code 0); then the socket and a non-blocking connect on the worker (readiness on epoll and kqueue, `ConnectEx` on IOCP). A refusal drops the session with no hook run and nothing counted open. The id comes back at once and is registered before `dial` returns, so a kill or a post right after finds the dial even while it waits for its worker; a kill there closes it before any packet.
+
+No hook runs until the connect finishes. On success `on_open` runs, and the connection takes the server's read, write, park and exchange limits with `DialSpec::idle` as its idle timeout. On failure, or when the timeout passes, only `on_close` runs, with `CloseReason::DialFailed(class)`, and `Event::DialFailed { id, class, code }` carries the raw OS error (0 when net-io's timer ended it). A drain still allows dials (a request in flight may need its upstream) and treats dialed connections as others; once the server stops, `dial` returns `ShuttingDown`. Per-source caps do not apply. `Stats::dialed` counts admitted dials, `Stats::dial_failed` those that did not connect, and `Stats::open` includes dialed connections.
+
+The pattern a proxy copies (a client session dials, parks, and is woken by the dialed session's post) is on `SessionContext::dial` in the crate docs, and runs whole as `tests/dial_pattern.rs`. Cost per dial: `socket`, a non-blocking `connect`, a registration, one readiness event or completion; one allocation (the boxed session); one branch per session call on every connection (factory session or dialed). Security: every dial passes the gate before any packet, so a gate can refuse internal or metadata addresses (the defence against server-side request forgery); `max_dialed` is a hard cap counted in the descriptor check; the connect always has a deadline; no name is looked up.
+
 ### `AdoptSpec`, `DrainReport`, `Stats`, `ListenerInfo`, `DoorState`
 
 ```rust
@@ -1851,6 +1879,7 @@ pub struct DrainReport { pub graceful: u32, pub killed: u32, pub took: Duration 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub open: u64, pub accepted: u64, pub refused: u64, pub closed: u64,
+    pub dialed: u64, pub dial_failed: u64,                                         // 0.8.18
     pub bytes_in: u64, pub bytes_out: u64,
     pub egress_denied: u64, pub killed: u64, pub slow_peers: u64, pub timeouts: u64,
     pub descriptor_pressure: u64, pub stale_completions: u64, pub session_panics: u64,
@@ -2180,6 +2209,7 @@ pub enum Event {
     ControlReacted { state: ControlState },
     StaleCompletion { worker: WorkerId },
     SessionPanicked { id: ConnectionId },
+    DialFailed { id: ConnectionId, class: OsErrorClass, code: i32 },    // 0.8.18: code is errno or the Winsock code, 0 for net-io's timer
     DriverFallback { wanted: DriverKind, using: DriverKind },
     Coalesced { kind: CoalescedKind, count: u32 },
 }
@@ -2580,6 +2610,7 @@ impl LocalOptions {
 | `UnixConnection::connect_with`, `UnixConnectOptions` | as `connect`, with the caller's timeout for a full backlog (`SO_SNDTIMEO`; Linux waits, macOS and FreeBSD refuse at once as `NotFound`; Windows takes no send timeout on a connect and does not use it) and the caller's limits (D-253) | as `connect`; `InvalidConfig { field: "timeout" }` for zero | P1 | 1 | `0.8.16` |
 | `UnixConnection::probe` | as `TcpConnection::probe`: one non-blocking 1-byte peek after a zero-timeout wait; `Open`, `Readable`, `PeerClosed` (D-253) | as `TcpConnection::probe` | P1 | 1 | `0.8.16` |
 | `AdoptSpec::worker`, `ServerHandle::adopt` | the adopted connection runs on the named reactor worker instead of the least-loaded one; from that worker's own thread the adopt wakes nothing; `ServerHandle::adopt` is `Server::adopt` for whoever holds a handle, a session among them. Connections a program keeps per worker (an upstream pool) are spread over the workers, so a quiet service with many workers finds an idle one less often: few workers suit quiet services (D-254) | as `Server::adopt`; `InvalidConfig { field: "worker" }` for a worker the server lacks (`TooLarge`), one that does not serve the listener, or any worker on the blocking pool (`Inconsistent`); `Refused { cause: Busy }` when its inbox is full (never sent to another worker) | P1 | 2 | `0.8.17` |
+| `ServerHandle::dial`, `SessionContext::dial`, `DialSpec` | an outgoing TCP connection on a reactor worker with the caller's session: the arguments, `max_dialed`, the gate (`AdmitStage::Dialed`), then a non-blocking connect bounded by the worker's timer; `on_open` when connected, only `on_close(DialFailed(class))` when not; the raw error in `Event::DialFailed`. Allowed during a drain (D-256) | `InvalidConfig` (zero timeout or idle, a worker the server lacks, `field: "driver"` on the blocking pool); `Refused { cause: DialCap(max) }`, `Refused { cause: Gate(code) }`, `Refused { cause: Busy }`; `ShuttingDown`; `Os` | P1 | 2 | `0.8.18` |
 | `UnixConnection::into_std_if` | Unix: gives the socket up as a blocking `UnixStream` with no timeouts once `allow` accepts the peer's credentials (read at connect); nothing written, shut down, or read; the kill slot is retired first, so an earlier `KillHandle` does nothing; on refusal the connection comes back in `IntoStdFailed` (D-253) | `PermissionDenied { what: "peer credentials" }`, `Unsupported`, `InvalidConfig { field: "connection" }` (bytes read ahead), `Killed`, `Closed`, `Os` | P1 | 1 | `0.8.16` |
 | `peer_credentials` | see [`PeerCredentials`](#peercredentials) | `Unsupported` | P1 | 2 | `0.4.0` (Windows `0.5.0`) |
 | `send_descriptors`, `recv_descriptors` | `SCM_RIGHTS`, at most 64 descriptors per message, attached to the first byte of a non-empty body that is sent in full (one gate check for the body); received through the connection's normal read path (deadlines, kill, drain), close-on-exec (`MSG_CMSG_CLOEXEC` on Linux; on macOS `FD_CLOEXEC` right after the receive, so a `fork` plus `exec` on another thread in between can inherit one); a truncated control message (`MSG_CTRUNC`) closes every descriptor received and fails the connection, since its bytes can no longer be framed (decision D-094); on a TLS connection both are `Unsupported` | `Handoff(Truncated)`, `InvalidConfig` (empty body, more than 64), `Unsupported`, `Os` | P0 | 3 | `0.4.0` |

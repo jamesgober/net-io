@@ -282,8 +282,16 @@ pub(crate) struct RegisteredConn {
     pub(crate) slot: Arc<KillSlot>,
     pub(crate) generation: u32,
     pub(crate) worker: u32,
+    /// The worker's table index; [`QUEUED`] for a dial its worker has not taken.
     pub(crate) index: u32,
+    /// A kill that reached a queued dial, applied when its worker takes it.
+    pub(crate) pending: Option<KillReason>,
 }
+
+/// `RegisteredConn::index` of a dial still in its worker's inbox (D-256): it has
+/// an id from `dial` on, so a kill or a post finds it.
+#[cfg(feature = "reactor")]
+pub(crate) const QUEUED: u32 = u32::MAX;
 
 struct WorkerTarget {
     shared: Weak<Shared>,
@@ -370,6 +378,10 @@ pub(crate) struct Shared {
     spawn_accept: OnceLock<SpawnAccept>,
     /// Admits an adopted connection (holds the engine weakly).
     adopt: OnceLock<AdoptFn>,
+    /// Starts a dial (holds the engine weakly; D-256).
+    dial: OnceLock<DialFn>,
+    /// The settings dialed connections run with.
+    pub(crate) dial_conf: Arc<ListenerConf>,
     /// The driver the limits resolve for.
     driver: DriverKind,
     /// The global cap, for `pressure`.
@@ -403,6 +415,11 @@ pub(crate) struct Shared {
     open: AtomicU32,
     busy: AtomicU32,
     accepted: AtomicU64,
+    /// Dials admitted, and those that did not connect.
+    pub(crate) dialed: AtomicU64,
+    pub(crate) dial_failed: AtomicU64,
+    /// Dialed connections open now, against `Limits::max_dialed`.
+    pub(crate) dialed_open: AtomicU32,
     refused: AtomicU64,
     refused_by: [AtomicU64; RefusalCause::COUNT],
     descriptor_pressure: AtomicU64,
@@ -421,6 +438,16 @@ pub(crate) struct Shared {
     pub(crate) tls: Option<Arc<dyn ErasedAcceptor>>,
 }
 
+impl super::Dialer for Shared {
+    fn dial(
+        &self,
+        spec: &super::DialSpec,
+        session: super::dial::DialBox,
+    ) -> Result<ConnectionId, NetError> {
+        Shared::dial(self, spec, session)
+    }
+}
+
 /// Admits an adopted connection on a listener.
 type AdoptFn = Box<
     dyn Fn(
@@ -433,6 +460,11 @@ type AdoptFn = Box<
         ) -> Result<ConnectionId, NetError>
         + Send
         + Sync,
+>;
+
+/// Starts a dial.
+type DialFn = Box<
+    dyn Fn(&super::DialSpec, super::dial::DialBox) -> Result<ConnectionId, NetError> + Send + Sync,
 >;
 
 /// Starts the accept thread of one listener.
@@ -478,9 +510,17 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Registers a connection its worker took; a kill that reached it while it
+    /// was a queued dial comes back, for the worker to apply.
     #[cfg(feature = "reactor")]
-    pub(crate) fn register_conn(&self, id: ConnectionId, conn: RegisteredConn) {
-        self.conn_shard(id.get()).insert(id.get(), conn);
+    pub(crate) fn register_conn(
+        &self,
+        id: ConnectionId,
+        conn: RegisteredConn,
+    ) -> Option<KillReason> {
+        self.conn_shard(id.get())
+            .insert(id.get(), conn)
+            .and_then(|old| old.pending)
     }
 
     #[cfg(feature = "reactor")]
@@ -660,6 +700,18 @@ impl Shared {
             })?;
         match self.adopt.get() {
             Some(f) => f(stream, peer, local, &conf, lane, worker),
+            None => Err(NetError::ShuttingDown),
+        }
+    }
+
+    /// `ServerHandle::dial` and `SessionContext::dial` (D-256).
+    pub(crate) fn dial(
+        &self,
+        spec: &super::DialSpec,
+        session: super::dial::DialBox,
+    ) -> Result<ConnectionId, NetError> {
+        match self.dial.get() {
+            Some(f) => f(spec, session),
             None => Err(NetError::ShuttingDown),
         }
     }
@@ -1026,7 +1078,7 @@ impl Shared {
     }
 
     pub(crate) fn kill(&self, id: ConnectionId, reason: KillReason) -> bool {
-        self.with_slot(id, |slot, generation| slot.kill(generation, reason))
+        self.with_slot(id, reason, |slot, generation| slot.kill(generation, reason))
     }
 
     /// A soft kill: the owner sends what is queued, then closes gracefully, all
@@ -1038,22 +1090,38 @@ impl Shared {
         within: Duration,
     ) -> bool {
         let within = within.min(crate::time::LONGEST);
-        self.with_slot(id, |slot, generation| {
+        self.with_slot(id, reason, |slot, generation| {
             slot.kill_soft(generation, reason, within)
         })
     }
 
     /// Runs `f` on the kill slot of connection `id` with its generation; `false`
     /// when no open connection of this server has that id.
-    fn with_slot(&self, id: ConnectionId, f: impl FnOnce(&KillSlot, u32) -> bool) -> bool {
+    /// A dial its worker has not taken yet keeps `reason` until it does, then
+    /// closes with it before connecting; nothing was sent, so a soft kill is a
+    /// kill there.
+    fn with_slot(
+        &self,
+        id: ConnectionId,
+        reason: KillReason,
+        f: impl FnOnce(&KillSlot, u32) -> bool,
+    ) -> bool {
         #[cfg(feature = "reactor")]
         if self.reactor {
-            let found = self
-                .conn_shard(id.get())
-                .get(&id.get())
-                .map(|c| (c.slot.clone(), c.generation));
+            let found = {
+                let mut shard = self.conn_shard(id.get());
+                match shard.get_mut(&id.get()) {
+                    Some(c) if c.index == QUEUED => {
+                        c.pending.get_or_insert(reason);
+                        return true;
+                    }
+                    Some(c) => Some((c.slot.clone(), c.generation)),
+                    None => None,
+                }
+            };
             return found.is_some_and(|(slot, generation)| f(&slot, generation));
         }
+        let _ = reason;
         for w in &self.workers {
             if w.current.load(Ordering::Acquire) != id.get() {
                 continue;
@@ -1075,8 +1143,11 @@ impl Shared {
 
     pub(crate) fn stats(&self) -> Stats {
         let mut s = Stats {
-            open: u64::from(self.open.load(Ordering::Relaxed)),
+            open: u64::from(self.open.load(Ordering::Relaxed))
+                + u64::from(self.dialed_open.load(Ordering::Relaxed)),
             accepted: self.accepted.load(Ordering::Relaxed),
+            dialed: self.dialed.load(Ordering::Relaxed),
+            dial_failed: self.dial_failed.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             descriptor_pressure: self.descriptor_pressure.load(Ordering::Relaxed),
             workers_lost: u64::from(self.workers_lost.load(Ordering::Relaxed)),
@@ -1108,7 +1179,8 @@ impl Shared {
         }
         #[cfg(feature = "reactor")]
         if self.reactor {
-            return self.open.load(Ordering::Acquire) == 0;
+            return self.open.load(Ordering::Acquire) == 0
+                && self.dialed_open.load(Ordering::Acquire) == 0;
         }
         self.busy.load(Ordering::Acquire) == 0 && self.queue_len.load(Ordering::Acquire) == 0
     }
@@ -1306,6 +1378,10 @@ impl Shared {
     }
 
     pub(crate) fn release(&self, listener: &ListenerConf, source: Option<PrefixKey>) {
+        if listener.dials {
+            self.dialed_open.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         self.open.fetch_sub(1, Ordering::AcqRel);
         self.update_pressure();
         listener.count.fetch_sub(1, Ordering::AcqRel);
@@ -1372,6 +1448,34 @@ pub(crate) struct ListenerConf {
     /// A per-worker group on the reactor: each worker accepts on its own socket in
     /// its own loop, and no accept thread runs (D-197).
     pub(crate) on_workers: bool,
+    /// The settings dialed connections run with (`Shared::dial_conf`, D-256):
+    /// counted against `max_dialed`, not the listener caps.
+    pub(crate) dials: bool,
+}
+
+impl ListenerConf {
+    /// The settings every dialed connection runs with: the server's limits, no
+    /// PROXY header, no TLS, no listener (D-256).
+    fn for_dials(limits: Effective) -> ListenerConf {
+        ListenerConf {
+            id: ListenerId(u16::MAX),
+            limits: Arc::new(limits),
+            tcp: TcpOptions::default(),
+            proxy: None,
+            lockdown_allowed: true,
+            tls: false,
+            #[cfg(feature = "reactor")]
+            killed: AtomicU32::new(0),
+            count: AtomicU32::new(0),
+            sources: SourceTable::new(1, 1),
+            door: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
+            wake: Wakes(Vec::new()),
+            workers: None,
+            on_workers: false,
+            dials: true,
+        }
+    }
 }
 
 #[cfg(feature = "reactor")]
@@ -1670,6 +1774,7 @@ fn bind_listener(
         wake,
         workers: dedicated,
         on_workers,
+        dials: false,
     });
     Ok((
         ListenerEntry {
@@ -1692,6 +1797,9 @@ pub struct Job<T> {
     /// The worker an adopt asked for (D-254); `None` lets the server choose.
     #[cfg_attr(not(feature = "reactor"), allow(dead_code))]
     worker: Option<WorkerId>,
+    /// A dial: the address, its timeout, and the caller's session (D-256).
+    #[cfg_attr(not(feature = "reactor"), allow(dead_code))]
+    dial: Option<super::dial::DialBox>,
 }
 
 /// A job's parts, for the worker that takes it.
@@ -1702,6 +1810,7 @@ pub(crate) type JobParts<T> = (
     T,
     Arc<ListenerConf>,
     Option<PrefixKey>,
+    Option<super::dial::DialBox>,
 );
 
 #[cfg(feature = "reactor")]
@@ -1713,6 +1822,7 @@ impl<T> Job<T> {
             self.ticket,
             self.listener,
             self.source,
+            self.dial,
         )
     }
 }
@@ -2097,6 +2207,8 @@ where
         next_listener: AtomicU32::new(next_listener),
         spawn_accept: OnceLock::new(),
         adopt: OnceLock::new(),
+        dial: OnceLock::new(),
+        dial_conf: Arc::new(ListenerConf::for_dials(limits)),
         base_limits: cfg.limits.clone(),
         trusted: cfg.trusted.clone(),
         queue_notify: OnceLock::new(),
@@ -2111,6 +2223,9 @@ where
         open: AtomicU32::new(0),
         busy: AtomicU32::new(0),
         accepted: AtomicU64::new(0),
+        dialed: AtomicU64::new(0),
+        dial_failed: AtomicU64::new(0),
+        dialed_open: AtomicU32::new(0),
         refused: AtomicU64::new(0),
         refused_by: Default::default(),
         descriptor_pressure: AtomicU64::new(0),
@@ -2170,6 +2285,13 @@ where
             None => Err(NetError::ShuttingDown),
         },
     ));
+    let weak = Arc::downgrade(&engine);
+    let _ = shared
+        .dial
+        .set(Box::new(move |spec, session| match weak.upgrade() {
+            Some(e) => e.dial(spec, session),
+            None => Err(NetError::ShuttingDown),
+        }));
     let weak = Arc::downgrade(&engine);
     let _ = shared.spawn_accept.set(Box::new(move |conf, rt, slot| {
         let Some(e) = weak.upgrade() else {
@@ -2929,6 +3051,7 @@ impl<W, G: Gate> Engine<W, G> {
             listener: conf.clone(),
             source,
             worker,
+            dial: None,
         };
         let (event_id, event_lane) = (job.info.id, job.info.lane);
         if let Err(job) = self.hand_over(job) {
@@ -3030,6 +3153,144 @@ impl<W, G: Gate> Engine<W, G> {
             Err(Some(cause)) => Err(NetError::Refused { cause }),
             Err(None) => Err(NetError::Closed),
         }
+    }
+
+    /// A dial (D-256): the arguments, `max_dialed`, the gate's `admit` with
+    /// `AdmitStage::Dialed`, then a socket handed to the worker, which connects.
+    /// A refusal drops `session` with no hook run and nothing counted open.
+    fn dial(
+        &self,
+        spec: &super::DialSpec,
+        session: super::dial::DialBox,
+    ) -> Result<ConnectionId, NetError> {
+        use crate::error::ConfigReason;
+        let shared = &self.shared;
+        let invalid = |field, reason| NetError::InvalidConfig { field, reason };
+        if shared.forked() {
+            return Err(NetError::ForkedChild);
+        }
+        #[cfg(feature = "reactor")]
+        let reactor = shared.reactor;
+        #[cfg(not(feature = "reactor"))]
+        let reactor = false;
+        if !reactor {
+            return Err(invalid("driver", ConfigReason::Inconsistent));
+        }
+        if spec.timeout.is_zero() {
+            return Err(invalid("timeout", ConfigReason::Zero));
+        }
+        if spec.idle.is_some_and(|d| d.is_zero()) {
+            return Err(invalid("idle", ConfigReason::Zero));
+        }
+        if let Some(w) = spec.worker {
+            if usize::from(w.0) >= shared.workers.len() {
+                let max = shared.workers.len().saturating_sub(1) as u64;
+                return Err(invalid("worker", ConfigReason::TooLarge { max }));
+            }
+        }
+        // A drain still dials: a request in flight may need its upstream.
+        if shared.stopping.load(Ordering::Acquire) {
+            return Err(NetError::ShuttingDown);
+        }
+        let peer = crate::addr::normalize_socket(spec.addr);
+        let refused = |cause: RefusalCause| {
+            shared.refused.fetch_add(1, Ordering::Relaxed);
+            shared.refused_by[cause.index()].fetch_add(1, Ordering::Relaxed);
+            shared.event(Event::Refused {
+                peer: Some(peer),
+                cause,
+            });
+            NetError::Refused { cause }
+        };
+        let max = shared.dial_conf.limits.max_dialed;
+        if !take_slot(&shared.dialed_open, max) {
+            return Err(refused(RefusalCause::DialCap(max)));
+        }
+        let release = || {
+            shared.dialed_open.fetch_sub(1, Ordering::AcqRel);
+        };
+        let unbound = if spec.addr.is_ipv6() {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let mut info = ConnectionInfo::new_tcp(
+            crate::id::issue_single(),
+            None,
+            WorkerId(0),
+            Origin::Dialed,
+            unbound,
+            peer,
+            self.clock.now(),
+        );
+        // A gate that panics refuses (fail closed), as for accepted connections.
+        let admitted = match guarded(|| self.gate.admit(&info, AdmitStage::Dialed)) {
+            Some(Ok(a)) => a,
+            Some(Err(refusal)) => {
+                release();
+                return Err(refused(RefusalCause::Gate(refusal.code())));
+            }
+            None => {
+                release();
+                return Err(refused(RefusalCause::Gate(0)));
+            }
+        };
+        info.lane = admitted.lane;
+        info.gate = admitted.tag;
+        let ticket = admitted.ticket;
+        let stream = match sys::tcp_socket(spec.addr.is_ipv6()) {
+            Ok(sock) => TcpStream::from(sock),
+            Err(e) => {
+                let reason = CloseReason::DialFailed(OsErrorClass::from_io(&e));
+                let _ = guarded(|| self.gate.closed(ticket, &info, reason));
+                release();
+                return Err(NetError::from_os("socket", e));
+            }
+        };
+        let id = info.id;
+        // The worker is chosen here, so the id can be registered before `dial`
+        // returns: a kill or a post right after finds it.
+        #[cfg(feature = "reactor")]
+        let worker = spec.worker.unwrap_or_else(|| {
+            let n = shared.shared_workers;
+            WorkerId(least_loaded(&shared.workers[..n], &shared.next_worker) as u16)
+        });
+        #[cfg(not(feature = "reactor"))]
+        let worker = spec.worker.unwrap_or(WorkerId(0));
+        #[cfg(feature = "reactor")]
+        let _ = shared.register_conn(
+            id,
+            RegisteredConn {
+                slot: shared.workers[usize::from(worker.0)].slot.clone(),
+                generation: 0,
+                worker: u32::from(worker.0),
+                index: QUEUED,
+                pending: None,
+            },
+        );
+        let job = Job {
+            stream: sys::Stream::Tcp(stream),
+            info,
+            ticket,
+            listener: shared.dial_conf.clone(),
+            source: None,
+            worker: Some(worker),
+            dial: Some(session),
+        };
+        // Counted before the worker can see the job, so `dial_failed` never
+        // runs ahead of `dialed`.
+        shared.dialed.fetch_add(1, Ordering::Relaxed);
+        if let Err(job) = self.hand_over(job) {
+            shared.dialed.fetch_sub(1, Ordering::Relaxed);
+            #[cfg(feature = "reactor")]
+            shared.unregister_conn(id);
+            let Job { info, ticket, .. } = job;
+            let reason = CloseReason::Refused(RefusalCause::Busy);
+            let _ = guarded(|| self.gate.closed(ticket, &info, reason));
+            release();
+            return Err(refused(RefusalCause::Busy));
+        }
+        Ok(id)
     }
 
     fn next_job(&self) -> Option<Job<G::Ticket>> {
@@ -3603,11 +3864,14 @@ impl<F: SessionFactory> Serve for Sessions<F> {
 /// The events of a connection's start, sent by the worker that took it, before
 /// anything that worker does with it.
 pub(crate) fn announce(shared: &Shared, info: &ConnectionInfo, listener: &ListenerConf) {
-    shared.event(Event::Accepted {
-        id: info.id,
-        peer: info.peer.socket_addr(),
-        listener: listener.id,
-    });
+    // A dial was not accepted: it has no listener, only its admission.
+    if !listener.dials {
+        shared.event(Event::Accepted {
+            id: info.id,
+            peer: info.peer.socket_addr(),
+            listener: listener.id,
+        });
+    }
     shared.event(Event::Admitted {
         id: info.id,
         lane: info.lane,
@@ -3752,6 +4016,7 @@ fn call<G: Gate, S: Session, R>(
         pressure,
         worker,
         grow_to: None,
+        dialer: None,
     };
     let r = guarded(|| f(session, &mut cx));
     let grow = cx.grow_to;

@@ -361,6 +361,14 @@ impl fmt::Display for NetError {
                     "the gate denied a write (code {code}); the connection was reset"
                 )
             }
+            NetError::Refused {
+                cause: RefusalCause::DialCap(0),
+            } => {
+                f.write_str("dial refused: max_dialed is 0 (set Limits::max_dialed to allow dials)")
+            }
+            NetError::Refused {
+                cause: RefusalCause::DialCap(max),
+            } => write!(f, "dial refused: max_dialed ({max}) reached"),
             NetError::Refused { cause } => {
                 write!(f, "the connection was refused: {}", cause.as_str())
             }
@@ -547,6 +555,10 @@ pub enum CloseReason {
     Limit(LimitKind),
     /// The OS reported an error not covered above.
     Io(OsErrorClass),
+    /// A dialed connection did not connect: refused, unreachable, reset, or
+    /// `TimedOut` when the dial's timeout passed (`DialSpec::timeout`). The raw
+    /// OS error goes to the event sink (`Event::DialFailed`).
+    DialFailed(OsErrorClass),
 }
 
 impl CloseReason {
@@ -581,6 +593,7 @@ impl CloseReason {
         CloseReason::SessionPanicked,
         CloseReason::Limit(LimitKind::Connections),
         CloseReason::Io(OsErrorClass::Other(0)),
+        CloseReason::DialFailed(OsErrorClass::Other(0)),
     ];
 
     /// A stable snake_case name for logs.
@@ -622,6 +635,7 @@ impl CloseReason {
             CloseReason::SessionPanicked => "session_panicked",
             CloseReason::Limit(_) => "limit",
             CloseReason::Io(_) => "io",
+            CloseReason::DialFailed(_) => "dial_failed",
         }
     }
 
@@ -670,11 +684,12 @@ impl CloseReason {
             CloseReason::SessionPanicked => 23,
             CloseReason::Limit(_) => 24,
             CloseReason::Io(_) => 25,
+            CloseReason::DialFailed(_) => 26,
         }
     }
 
     /// The number of distinct indexes [`CloseReason::index`] returns.
-    pub(crate) const COUNT: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 
     /// The close reason for a timeout of this kind.
     pub(crate) fn for_timeout(kind: TimeoutKind) -> CloseReason {
@@ -727,10 +742,14 @@ pub enum RefusalCause {
     /// A local socket peer's user id is not the one the listener requires
     /// (`LocalOptions::require_uid`).
     Credentials,
+    /// A dial found the server's dialed connections at `Limits::max_dialed`,
+    /// carried here. The cap is 0, refusing every dial, until it is set.
+    DialCap(u32),
 }
 
 impl RefusalCause {
-    /// One value per counter slot in `index` order (`Gate` carries code 0).
+    /// One value per counter slot in `index` order (`Gate` carries code 0,
+    /// `DialCap` cap 0).
     pub(crate) const BY_INDEX: [RefusalCause; RefusalCause::COUNT] = [
         RefusalCause::GlobalCap,
         RefusalCause::ListenerCap,
@@ -743,6 +762,7 @@ impl RefusalCause {
         RefusalCause::Shed,
         RefusalCause::Lockdown,
         RefusalCause::Credentials,
+        RefusalCause::DialCap(0),
     ];
 
     /// A stable snake_case name for logs.
@@ -760,6 +780,7 @@ impl RefusalCause {
             RefusalCause::Shed => "shed",
             RefusalCause::Lockdown => "lockdown",
             RefusalCause::Credentials => "credentials",
+            RefusalCause::DialCap(_) => "dial_cap",
         }
     }
 
@@ -776,10 +797,11 @@ impl RefusalCause {
             RefusalCause::Shed => 8,
             RefusalCause::Lockdown => 9,
             RefusalCause::Credentials => 10,
+            RefusalCause::DialCap(_) => 11,
         }
     }
 
-    pub(crate) const COUNT: usize = 11;
+    pub(crate) const COUNT: usize = 12;
 }
 
 /// Which configured bound was hit.
@@ -1103,6 +1125,7 @@ mod tests {
             CloseReason::SessionPanicked,
             CloseReason::Limit(LimitKind::ReadBuffer),
             CloseReason::Io(OsErrorClass::Reset),
+            CloseReason::DialFailed(OsErrorClass::Refused),
         ];
         let mut seen = [false; CloseReason::COUNT];
         for r in all {
@@ -1113,8 +1136,11 @@ mod tests {
     }
 
     #[test]
-    fn test_close_reason_size_is_eight_bytes() {
-        assert!(std::mem::size_of::<CloseReason>() <= 8);
+    fn test_close_reason_size_is_twelve_bytes() {
+        // Eight until 0.8.18: `DialFailed` and `Io` each carry an `OsErrorClass`,
+        // and both cannot use its spare tag values for the outer tag (D-256).
+        assert!(std::mem::size_of::<CloseReason>() <= 12);
+        assert!(std::mem::size_of::<RefusalCause>() <= 8);
     }
 
     #[test]

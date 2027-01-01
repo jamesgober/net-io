@@ -11,6 +11,23 @@
 
 ## [Unreleased]
 
+## [0.8.18] - 2027-01-01
+
+Dialed connections: a server opens outgoing TCP connections on its own event
+loop, with the caller's session, under its limits, gate, timers, drain and kill.
+Additive: every 0.8 program builds and behaves as before.
+
+### Added
+
+- `ServerHandle::dial(spec, session)` and `SessionContext::dial(spec, session)`, with `DialSpec::tcp(addr)` and its `worker`, `timeout` (default 10 s) and `idle`. The connect runs on a reactor worker, bounded by the worker's timer; `on_open` runs when it connects, and only `on_close(DialFailed(class))` when it does not. A session dials onto its own worker by default (D-256).
+- `Limits::max_dialed` and its getter: dialed connections have a cap of their own, 0 until set, counted in the descriptor check.
+- `CloseReason::DialFailed(OsErrorClass)`, `RefusalCause::DialCap(max)`, `Event::DialFailed { id, class, code }` (the raw OS error), `Stats::dialed` and `Stats::dial_failed`.
+
+### Changed
+
+- `Stats::open` and a drain count dialed connections.
+- `CloseReason` is 12 bytes, 8 before: two variants now carry an `OsErrorClass`.
+
 ## [0.8.17] - 2027-01-01
 
 ### Added
@@ -1050,7 +1067,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.17...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.18...HEAD
+[0.8.18]: https://github.com/jamesgober/net-io/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/jamesgober/net-io/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/jamesgober/net-io/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/jamesgober/net-io/compare/v0.8.14...v0.8.15

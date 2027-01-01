@@ -1,9 +1,13 @@
 //! The server: listeners, workers, the door, drain, and shutdown.
 
+mod dial;
 mod engine;
 #[cfg(feature = "reactor")]
 mod reactor;
 mod source;
+
+pub use dial::DialSpec;
+pub(crate) use dial::{Dialer, boxed as dial_box};
 
 use std::any::TypeId;
 use std::fmt;
@@ -78,6 +82,13 @@ pub struct Stats {
     pub accepted: u64,
     /// Connections refused.
     pub refused: u64,
+    /// Dials admitted: past `max_dialed` and the gate, the connect started
+    /// (`ServerHandle::dial`, `SessionContext::dial`). Each closes once, as any
+    /// connection, and is counted in `closed` then.
+    pub dialed: u64,
+    /// Dials that did not connect (`CloseReason::DialFailed`), the timeout's
+    /// included.
+    pub dial_failed: u64,
     /// Connections closed.
     pub closed: u64,
     /// Bytes received.
@@ -1495,6 +1506,54 @@ impl ServerHandle {
     /// As [`Server::adopt`].
     pub fn adopt(&self, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError> {
         adopt(&self.shared, conn, spec)
+    }
+
+    /// Opens an outgoing connection that `session` runs, from any thread: on
+    /// the worker `spec` names, or the least loaded one. Returns its id at once;
+    /// the connect runs on the worker, bounded by [`DialSpec::timeout`].
+    ///
+    /// Everything [`SessionContext::dial`](crate::SessionContext::dial) says
+    /// holds here: the checks and their order, `max_dialed` (0 until set), the
+    /// gate, the hooks, and the errors. A session on a worker uses `cx.dial`,
+    /// which picks its own worker by default.
+    ///
+    /// ```no_run
+    /// use net_io::{AllowAll, DialSpec, Input, Limits, ListenerSpec, ServerBuilder, Session,
+    ///     SessionContext, Step};
+    ///
+    /// struct Ping;
+    /// impl Session for Ping {
+    ///     fn on_open(&mut self, cx: &mut SessionContext<'_>) -> Step {
+    ///         let _ = cx.output().push(b"ping\n");
+    ///         Step::Write
+    ///     }
+    ///     fn on_data(&mut self, _cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+    ///         let n = input.bytes().len();
+    ///         input.consume(n);
+    ///         Step::Close
+    ///     }
+    /// }
+    ///
+    /// let server = ServerBuilder::new()
+    ///     .listener(ListenerSpec::tcp("127.0.0.1:0"))
+    ///     .limits(Limits::builder().max_dialed(64).build()?)
+    ///     .sessions(|_info: &net_io::ConnectionInfo| Ping)
+    ///     .gate(AllowAll)
+    ///     .build()?;
+    /// let id = server.handle().dial(DialSpec::tcp("127.0.0.1:9000".parse().unwrap()), Ping)?;
+    /// # let _ = id;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionContext::dial`](crate::SessionContext::dial).
+    pub fn dial(
+        &self,
+        spec: DialSpec,
+        session: impl crate::session::Session,
+    ) -> Result<ConnectionId, NetError> {
+        self.shared.dial(&spec, dial::boxed(&spec, session))
     }
 
     /// Aborts the connection `id`; `false` if it already closed or belongs to another server.

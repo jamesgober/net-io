@@ -169,6 +169,7 @@ pub struct Limits {
     max_connections: Option<u32>,
     max_per_listener: Option<u32>,
     max_per_source: Option<(u32, PrefixPolicy)>,
+    max_dialed: Option<u32>,
     backlog: Option<u32>,
     accept_batch: Option<u16>,
     handshake_timeout: Option<Duration>,
@@ -197,6 +198,8 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Effective {
     pub max_connections: u32,
+    /// Dialed connections open at once; 0 refuses every dial.
+    pub max_dialed: u32,
     pub max_per_listener: u32,
     pub max_per_source: u32,
     pub source_policy: PrefixPolicy,
@@ -250,6 +253,7 @@ impl Effective {
         let max_connections = if blocking { 128 } else { 10_000 };
         Effective {
             max_connections,
+            max_dialed: 0,
             max_per_listener: max_connections,
             max_per_source: if blocking { 16 } else { 256 },
             source_policy: PrefixPolicy::DEFAULT,
@@ -390,7 +394,7 @@ impl Limits {
             ));
         }
         if let Some(have) = descriptor_limit {
-            let need = descriptors_needed(e.max_connections, workers);
+            let need = descriptors_needed(e.max_connections, e.max_dialed, workers);
             if need > have {
                 return Err(invalid(
                     "max_connections",
@@ -415,6 +419,7 @@ impl Limits {
             .unwrap_or((d.graceful_linger, d.graceful_linger_bytes));
         Effective {
             max_connections,
+            max_dialed: self.max_dialed.unwrap_or(d.max_dialed),
             max_per_listener: self.max_per_listener.unwrap_or(max_connections),
             max_per_source,
             source_policy,
@@ -458,6 +463,7 @@ impl Limits {
         }
         pick!(
             max_connections,
+            max_dialed,
             max_per_listener,
             max_per_source,
             backlog,
@@ -487,6 +493,7 @@ impl Limits {
     fn from_effective(e: &Effective) -> Limits {
         Limits {
             max_connections: Some(e.max_connections),
+            max_dialed: Some(e.max_dialed),
             max_per_listener: Some(e.max_per_listener),
             max_per_source: Some((e.max_per_source, e.source_policy)),
             backlog: Some(e.backlog),
@@ -518,6 +525,12 @@ impl Limits {
     #[must_use]
     pub fn max_connections(&self) -> Option<u32> {
         self.max_connections
+    }
+    /// The most dialed connections open at once (`ServerHandle::dial`); `None`
+    /// when not set, which is 0: every dial refused.
+    #[must_use]
+    pub fn max_dialed(&self) -> Option<u32> {
+        self.max_dialed
     }
     /// The per-listener connection cap.
     #[must_use]
@@ -663,8 +676,8 @@ impl Limits {
 
 /// Descriptors a configuration needs: connections, two wake descriptors per
 /// worker, and a fixed reserve for listeners and the spare descriptor.
-pub(crate) fn descriptors_needed(max_connections: u32, workers: u16) -> u64 {
-    u64::from(max_connections) + 2 * u64::from(workers) + 32
+pub(crate) fn descriptors_needed(max_connections: u32, max_dialed: u32, workers: u16) -> u64 {
+    u64::from(max_connections) + u64::from(max_dialed) + 2 * u64::from(workers) + 32
 }
 
 fn invalid(field: &'static str, reason: ConfigReason) -> NetError {
@@ -709,6 +722,16 @@ impl LimitsBuilder {
     setter!(
         /// The per-listener connection cap.
         max_per_listener,
+        u32
+    );
+    setter!(
+        /// The most dialed connections open at once (`ServerHandle::dial`,
+        /// `SessionContext::dial`). They have their own cap, apart from
+        /// `max_connections`, so accepted connections cannot use up the room
+        /// for dials or the other way round; both count in the descriptor check.
+        /// Default 0: every dial is refused with `RefusalCause::DialCap` until
+        /// this is set.
+        max_dialed,
         u32
     );
     setter!(
@@ -944,6 +967,14 @@ impl LimitsBuilder {
         if l.max_connections.is_some_and(|n| n > MAX_CONNECTIONS) {
             return Err(invalid(
                 "max_connections",
+                ConfigReason::TooLarge {
+                    max: u64::from(MAX_CONNECTIONS),
+                },
+            ));
+        }
+        if l.max_dialed.is_some_and(|n| n > MAX_CONNECTIONS) {
+            return Err(invalid(
+                "max_dialed",
                 ConfigReason::TooLarge {
                     max: u64::from(MAX_CONNECTIONS),
                 },
@@ -1199,6 +1230,33 @@ mod tests {
             small.validate(4, None),
             Err(NetError::InvalidConfig {
                 reason: ConfigReason::BudgetBelowWorkers { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_the_descriptor_check_counts_max_dialed() {
+        let l = Limits::builder().max_connections(1000).build().unwrap();
+        assert!(l.validate(4, Some(1100)).is_ok());
+        assert_eq!(l.max_dialed(), None);
+        let dialing = l.to_builder().max_dialed(500).build().unwrap();
+        assert_eq!(dialing.max_dialed(), Some(500));
+        // 1000 accepted + 500 dialed + 2 per worker + 32.
+        assert!(matches!(
+            dialing.validate(4, Some(1100)),
+            Err(NetError::InvalidConfig {
+                reason: ConfigReason::DescriptorLimit {
+                    have: 1100,
+                    need: 1540
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Limits::builder().max_dialed(MAX_CONNECTIONS + 1).build(),
+            Err(NetError::InvalidConfig {
+                field: "max_dialed",
                 ..
             })
         ));
