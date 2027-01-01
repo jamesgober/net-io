@@ -7,7 +7,8 @@
 //! - `t<ms>`: parks for that long, then answers `t`;
 //! - `q<ms>`: yields for that long sending nothing, then answers `done`;
 //! - `f`: yields for ever, pushing 16 KiB each turn;
-//! - `x<ms>`: sets the exchange deadline that far ahead and yields for ever.
+//! - `x<ms>`: sets the exchange deadline that far ahead and yields for ever;
+//! - `z`: yields for ever with no deadline, counting its turns.
 
 mod common;
 
@@ -19,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use common::{DRIVERS, addr, eventually};
 use net_io::{
-    CloseReason, Completer, ConnectionId, ConnectionInfo, DriverKind, Input, Limits, ListenerSpec,
-    MinRate, Server, ServerBuilder, Session, SessionContext, Step, TimeoutKind,
+    CloseReason, Completer, ConnectionId, ConnectionInfo, DriverKind, Input, KillReason, Limits,
+    ListenerSpec, MinRate, Server, ServerBuilder, Session, SessionContext, Step, TimeoutKind,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -37,6 +38,8 @@ struct Shared {
     gap_max: AtomicU64,
     stop: AtomicBool,
     parked: Mutex<Option<(Completer, ConnectionId)>>,
+    /// The connection yielding for ever with no deadline (`z`).
+    endless: Mutex<Option<ConnectionId>>,
     closed: Mutex<Vec<&'static str>>,
 }
 
@@ -49,6 +52,7 @@ enum Role {
     Quiet(Instant),
     Flood,
     Endless,
+    Unbounded,
     Done,
 }
 
@@ -116,6 +120,11 @@ impl Session for Mixed {
                 cx.set_exchange_deadline(Some(Instant::now() + millis(&line)));
                 Step::Yield
             }
+            (Role::Unknown, Some(b'z')) => {
+                self.role = Role::Unbounded;
+                *self.shared.endless.lock().expect("endless") = Some(cx.info().id);
+                Step::Yield
+            }
             _ => Step::Close,
         }
     }
@@ -143,6 +152,10 @@ impl Session for Mixed {
                 Step::Yield
             }
             Role::Endless => Step::Yield,
+            Role::Unbounded => {
+                self.turn();
+                Step::Yield
+            }
             _ => Step::Read,
         }
     }
@@ -399,6 +412,82 @@ fn test_the_exchange_deadline_ends_an_endless_yield_chain() {
         assert_eq!(
             *shared.closed.lock().expect("closed"),
             ["exchange_deadline"],
+            "{driver:?}"
+        );
+    }
+}
+
+/// Starts a `z` chain (no exchange deadline) and waits until it has taken 1,000
+/// turns.
+fn endless_chain(driver: DriverKind, shared: &Arc<Shared>) -> (Server, TcpStream, ConnectionId) {
+    let s = server(driver, shared, Limits::builder().build().expect("limits"));
+    let mut c = connect(addr(&s));
+    c.write_all(b"z\n").expect("send");
+    assert!(
+        eventually(WAIT, || shared.seq.load(Ordering::Relaxed) >= 1_000),
+        "{driver:?}: the chain never ran"
+    );
+    let id = shared.endless.lock().expect("endless").expect("id");
+    (s, c, id)
+}
+
+/// The peer sees the connection end: FIN or reset.
+fn ended(c: &mut TcpStream, driver: DriverKind) {
+    let mut b = [0u8; 16];
+    match c.read(&mut b) {
+        Ok(0) => {}
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("{driver:?}: {other:?}"),
+    }
+}
+
+/// A kill ends a chain that never ends by itself and has no exchange deadline.
+#[test]
+fn test_a_kill_ends_an_endless_yield_chain() {
+    for &driver in DRIVERS {
+        let shared = Arc::new(Shared::default());
+        let (s, mut c, id) = endless_chain(driver, &shared);
+        let t = Instant::now();
+        assert!(s.handle().kill(id, KillReason(9)), "{driver:?}");
+        ended(&mut c, driver);
+        assert!(t.elapsed() < Duration::from_secs(3), "{driver:?}");
+        assert!(eventually(WAIT, || !shared
+            .closed
+            .lock()
+            .expect("closed")
+            .is_empty()));
+        assert_eq!(
+            *shared.closed.lock().expect("closed"),
+            ["killed"],
+            "{driver:?}"
+        );
+    }
+}
+
+/// A server stop whose drain deadline passes ends a chain that never ends by
+/// itself and has no exchange deadline.
+#[test]
+fn test_a_drain_deadline_ends_an_endless_yield_chain() {
+    for &driver in DRIVERS {
+        let shared = Arc::new(Shared::default());
+        let (s, mut c, _) = endless_chain(driver, &shared);
+        let t = Instant::now();
+        let report = s.shutdown(Instant::now() + Duration::from_millis(300));
+        let took = t.elapsed();
+        assert_eq!((report.graceful, report.killed), (0, 1), "{driver:?}");
+        assert!(
+            took >= Duration::from_millis(290) && took < Duration::from_secs(3),
+            "{driver:?}: {took:?}"
+        );
+        ended(&mut c, driver);
+        assert!(eventually(WAIT, || !shared
+            .closed
+            .lock()
+            .expect("closed")
+            .is_empty()));
+        assert_eq!(
+            *shared.closed.lock().expect("closed"),
+            ["drain_deadline"],
             "{driver:?}"
         );
     }

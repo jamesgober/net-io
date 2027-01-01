@@ -198,9 +198,13 @@ pub enum Step {
     /// The write timeout measures how long the peer takes to accept bytes: each
     /// turn of a yield chain counts as progress, so a chain that keeps the peer fed
     /// is never closed by it, however long it runs. The exchange deadline, if the
-    /// session set one, still ends it. A post that arrives during a yield waits for
-    /// the connection's next `Park` or `Read`, as during a `Write`. Added in 0.8.15:
-    /// a session that returns it needs net-io 0.8.15 or later.
+    /// session set one, still ends it, as do a kill and a drain's deadline. A session
+    /// that yields with nothing to send is called again at once (at the next pass),
+    /// keeps the worker busy, and no timeout ends it unless an exchange deadline is
+    /// set: waiting for something is what `Park` is for. A post that arrives during
+    /// a yield waits for the connection's next `Park` or `Read`, as during a
+    /// `Write`. Added in 0.8.15: a session that returns it needs net-io 0.8.15 or
+    /// later.
     Yield,
     /// No reads, no idle timer, until a completion or the park deadline.
     Park {
