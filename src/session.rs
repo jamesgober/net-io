@@ -98,8 +98,8 @@ pub trait Session: Send + 'static {
     /// there means the park timeout from now, as everywhere else.
     ///
     /// A reset during a park is not reported here: the connection closes with
-    /// `CloseReason::Io`. Where a FIN is not seen until the park ends, see
-    /// [`ParkedFin`].
+    /// [`CloseReason::PeerReset`](crate::CloseReason::PeerReset). Where a FIN is
+    /// not seen until the park ends, see [`ParkedFin`].
     fn on_peer_closed_while_parked(&mut self, cx: &mut SessionContext<'_>) -> ParkedFin {
         let _ = cx;
         ParkedFin::KeepParking
@@ -183,6 +183,29 @@ pub enum Step {
     Read,
     /// Flush pending output, then `on_writable`.
     Write,
+    /// Flush pending output, then give the worker back: `on_writable` runs at the
+    /// worker's next pass, after it has looked at the OS, its timers, kills, and
+    /// posts, and resumed every other connection that yielded before (each at most
+    /// once a pass). For a session that has more to send than it should produce in
+    /// one call, such as a streamed body in many small chunks, so one connection
+    /// does not hold a reactor worker for the whole body. A send that has to wait
+    /// for the peer gives the worker back already: its completion calls
+    /// `on_writable`, as for `Write`.
+    ///
+    /// On the blocking driver the connection has its thread to itself, so
+    /// `on_writable` runs at once, after the same checks.
+    ///
+    /// The write timeout measures how long the peer takes to accept bytes: each
+    /// turn of a yield chain counts as progress, so a chain that keeps the peer fed
+    /// is never closed by it, however long it runs. The exchange deadline, if the
+    /// session set one, still ends it, as do a kill and a drain's deadline. A session
+    /// that yields with nothing to send is called again at once (at the next pass),
+    /// keeps the worker busy, and no timeout ends it unless an exchange deadline is
+    /// set: waiting for something is what `Park` is for. A post that arrives during
+    /// a yield waits for the connection's next `Park` or `Read`, as during a
+    /// `Write`. Added in 0.8.15: a session that returns it needs net-io 0.8.15 or
+    /// later.
+    Yield,
     /// No reads, no idle timer, until a completion or the park deadline.
     Park {
         /// The deadline; `None` uses the park timeout.

@@ -2335,6 +2335,32 @@ impl Link {
         self.check_rate_in(now)
     }
 
+    /// A turn of a `Step::Yield` chain: the checks a wait would make, then the turn
+    /// counts as progress, as a byte sent does, so the write timeout measures only
+    /// how long the peer takes to accept bytes and never a session that is busy
+    /// sending (D-251). The exchange deadline still bounds the chain.
+    pub(crate) fn yield_turn(&mut self, now: Instant) -> Result<(), NetError> {
+        self.yield_check(now)?;
+        self.progress_at = now;
+        Ok(())
+    }
+
+    /// The checks of a connection that yielded: a kill or a failure already
+    /// recorded, and the exchange deadline.
+    pub(crate) fn yield_check(&mut self, now: Instant) -> Result<(), NetError> {
+        self.check_sendable()?;
+        if self.exchange_deadline.is_some_and(|d| now >= d) {
+            return Err(self.timed_out(TimeoutKind::Exchange));
+        }
+        Ok(())
+    }
+
+    /// When a connection that yielded must look at the clock: its exchange deadline.
+    #[cfg(feature = "reactor")]
+    pub(crate) fn yield_timer(&self) -> Option<Instant> {
+        self.exchange_deadline
+    }
+
     /// When a wait for room to write must look at the clock again.
     #[cfg(feature = "reactor")]
     pub(crate) fn write_timer(&self, now: Instant) -> Instant {

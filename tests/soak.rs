@@ -690,30 +690,6 @@ fn clients(
     threads
 }
 
-fn warm_up(driver: DriverKind, workers: u16) {
-    let server = ServerBuilder::new()
-        .listener(ListenerSpec::tcp("127.0.0.1:0"))
-        .driver(driver)
-        .workers(workers)
-        .sessions(|_: &ConnectionInfo| Soak::default())
-        .gate(AllowAll)
-        .build()
-        .expect("build");
-    server.open_door().expect("open");
-    let at = common::addr(&server);
-    // The same clients as the run, for two seconds: their first sockets and threads
-    // make handles the OS keeps (six servers in a row leave the count where it was).
-    let stop = Arc::new(AtomicBool::new(false));
-    let counts = Arc::new(Counts::default());
-    let threads = clients(at, &stop, &counts, Duration::from_secs(20));
-    std::thread::sleep(Duration::from_secs(2));
-    stop.store(true, Ordering::Relaxed);
-    for t in threads {
-        let _ = t.join();
-    }
-    let _ = server.shutdown(Instant::now() + Duration::from_secs(2));
-}
-
 #[test]
 fn test_soak_with_normal_and_hostile_peers() {
     let length = env_secs("NET_IO_SOAK_SECS", 15);
@@ -726,16 +702,61 @@ fn test_soak_with_normal_and_hostile_peers() {
     // Hostile peers must be closed well within this; the limits below add up to 6 s.
     let hostile_limit = Duration::from_secs(20);
 
-    // The baseline after one server has run and stopped: the first sockets and
-    // completion ports make handles the OS keeps for the life of the process.
     // The driver that runs: `Auto` is the pool without the `reactor` feature or
     // with `net_io_force_blocking`, and the pool needs a thread per connection.
     let pool = driver == DriverKind::Blocking
         || (driver == DriverKind::Auto
             && (cfg!(not(feature = "reactor")) || cfg!(net_io_force_blocking)));
     let workers: u16 = if pool { 256 } else { 4 };
-    warm_up(driver, workers);
-    let (_, baseline_descriptors) = sample();
+
+    // The baseline after a run as large as the measured one has stopped: the OS
+    // keeps handles (semaphores, events, files) up to what the process's peak
+    // needed, for the life of the process. Three soaks in one process end with the
+    // same count of every handle type on Windows; a smaller warm-up left the
+    // baseline up to 77 handles short of that ceiling (D-252).
+    soak_once(
+        driver,
+        workers,
+        length.min(Duration::from_secs(15)),
+        every,
+        hostile_limit,
+    );
+    let baseline_descriptors = lowest_descriptors(Duration::from_secs(2));
+    soak_once(driver, workers, length, every, hostile_limit);
+    // Unix counts descriptors, exactly. Windows counts every kernel handle.
+    // A leak per connection would be millions over a soak.
+    let slack = if cfg!(windows) { 32 } else { 8 };
+    let after = common::eventually(Duration::from_secs(10), || {
+        sample().1 <= baseline_descriptors + slack
+    });
+    assert!(
+        after,
+        "descriptors or handles: {} before the server, {} after",
+        baseline_descriptors,
+        sample().1
+    );
+}
+
+/// The lowest descriptor or handle count seen over `span`, sampled every 250 ms.
+fn lowest_descriptors(span: Duration) -> u64 {
+    let until = Instant::now() + span;
+    let mut low = sample().1;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(250));
+        low = low.min(sample().1);
+    }
+    low
+}
+
+/// One server under the normal and hostile clients for `length`, with every check
+/// but the handle count, which needs a baseline from an earlier run.
+fn soak_once(
+    driver: DriverKind,
+    workers: u16,
+    length: Duration,
+    every: Duration,
+    hostile_limit: Duration,
+) {
     let recent = Recent::default();
     let limits = Limits::builder()
         .max_connections(1_500)
@@ -800,7 +821,7 @@ fn test_soak_with_normal_and_hostile_peers() {
     }
 
     let started = Instant::now();
-    let _ = START.set(started);
+    let _ = START.get_or_init(|| started);
     let mut samples: Vec<(Duration, u64, u64, u64)> = Vec::new();
     while started.elapsed() < length {
         std::thread::sleep(every.min(length.saturating_sub(started.elapsed())));
@@ -884,18 +905,4 @@ fn test_soak_with_normal_and_hostile_peers() {
         );
     }
     let _ = server.shutdown(Instant::now() + Duration::from_secs(5));
-    // Unix counts descriptors, exactly. Windows counts every kernel handle, and a run
-    // ends 15 above its warm-up whether it lasted 30 s or 150 s, with the same
-    // clients and the same server: a cost of the run's shape, not of its length.
-    // A leak per connection would be millions over a soak.
-    let slack = if cfg!(windows) { 32 } else { 8 };
-    let after = common::eventually(Duration::from_secs(10), || {
-        sample().1 <= baseline_descriptors + slack
-    });
-    assert!(
-        after,
-        "descriptors or handles: {} before the server, {} after",
-        baseline_descriptors,
-        sample().1
-    );
 }
