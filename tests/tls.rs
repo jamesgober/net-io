@@ -1463,3 +1463,69 @@ fn test_a_record_that_arrives_during_a_push_waits_for_it() {
         assert_eq!(rec.wait_close(), CloseReason::PeerClosed, "{driver:?}");
     }
 }
+
+/// Paper test 5 (D-250): a TLS client that sends `close_notify` and its FIN while
+/// the connection is parked: the FIN behind the record is reported during the park
+/// on Linux (both drivers) and on the epoll and kqueue reactor; the record is not
+/// read until the park ends.
+#[test]
+fn test_a_tls_close_during_a_park_is_reported() {
+    use std::time::Instant;
+    struct Parks(Arc<Mutex<Option<Instant>>>);
+    impl Session for Parks {
+        fn on_data(&mut self, _: &mut SessionContext<'_>, input: &mut Input) -> Step {
+            let n = input.bytes().len();
+            input.consume(n);
+            Step::Park {
+                until: Some(Instant::now() + Duration::from_millis(1500)),
+            }
+        }
+        fn on_timeout(&mut self, _: &mut SessionContext<'_>, _: net_io::TimeoutKind) -> Step {
+            Step::Close
+        }
+        fn on_peer_closed_while_parked(&mut self, _: &mut SessionContext<'_>) -> net_io::ParkedFin {
+            *self.0.lock().expect("seen") = Some(Instant::now());
+            net_io::ParkedFin::KeepParking
+        }
+    }
+    for &driver in common::DRIVERS {
+        let rec = Recorder::default();
+        let seen: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let factory_seen = seen.clone();
+        let server = tls_server(
+            ServerBuilder::new()
+                .driver(driver)
+                .sessions(move |_: &ConnectionInfo| Parks(factory_seen.clone())),
+            &rec,
+            Limits::default(),
+        );
+        let mut c = ToyClient::connect(&server);
+        c.send(b"a");
+        std::thread::sleep(Duration::from_millis(150));
+        let fin = Instant::now();
+        c.0.write_all(&[0, 0]).expect("close_notify");
+        c.0.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        // Where a park watches for a hangup that bytes in front do not hide.
+        const BLOCKING: bool = cfg!(target_os = "linux");
+        const REACTOR: bool = cfg!(unix);
+        let reported = match driver {
+            DriverKind::Blocking => BLOCKING,
+            _ => REACTOR,
+        };
+        if reported {
+            assert!(
+                eventually(Duration::from_millis(700), || seen
+                    .lock()
+                    .expect("seen")
+                    .is_some()),
+                "{driver:?}: the close during the park was not reported"
+            );
+            let at = seen.lock().expect("seen").expect("seen");
+            assert!(
+                at.duration_since(fin) < Duration::from_millis(700),
+                "{driver:?}"
+            );
+        }
+        let _ = rec.wait_close();
+    }
+}

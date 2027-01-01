@@ -600,6 +600,8 @@ impl PipeStream {
                 let s = &sides.write;
                 Ok(s.pending.then(|| s.event.as_raw_handle()))
             }
+            // Waiting for a hangup would start a read: never asked of a pipe.
+            Interest::Hangup => Err(io::Error::from(io::ErrorKind::Unsupported)),
         })?;
         let Some(event) = event else {
             return Ok(Ready::Socket);

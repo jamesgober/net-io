@@ -199,6 +199,27 @@ impl Stream {
         wait(self.sock(), interest, wake, timeout)
     }
 
+    /// What the peer did, from a one-byte peek that never waits and reads nothing.
+    pub(crate) fn peer_state(&self) -> PeerState {
+        match peek_one(self) {
+            Ok(0) => PeerState::Fin,
+            Ok(_) => PeerState::Bytes,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => PeerState::Quiet,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => PeerState::Unknown,
+            Err(e) => PeerState::Failed(e),
+        }
+    }
+
+    /// The connection's pending failure (`SO_ERROR`), cleared by reading it: a reset
+    /// queued behind bytes not read yet.
+    pub(crate) fn take_failure(&self) -> Option<io::Error> {
+        #[cfg(all(windows, feature = "local"))]
+        if let Stream::Pipe(_) = self {
+            return None;
+        }
+        take_error(self.sock()).ok().flatten()
+    }
+
     /// A reset instead of a FIN at close.
     pub(crate) fn set_abortive(&self) {
         #[cfg(all(windows, feature = "local"))]
@@ -279,6 +300,28 @@ pub(crate) enum Interest {
     Read,
     /// Room to write (or an error).
     Write,
+    /// The peer's FIN or a failure, not bytes alone, where the OS can tell
+    /// ([`HANGUP_WAIT`]); elsewhere the same as `Read`.
+    Hangup,
+}
+
+/// Whether a wait for [`Interest::Hangup`] ignores bytes and still sees a FIN queued
+/// behind them (Linux `POLLRDHUP`).
+pub(crate) const HANGUP_WAIT: bool = cfg!(target_os = "linux");
+
+/// What a one-byte peek found on a stream; nothing is read.
+#[derive(Debug)]
+pub(crate) enum PeerState {
+    /// Nothing queued; the peer is still open.
+    Quiet,
+    /// Bytes are queued (a FIN or a reset may be behind them).
+    Bytes,
+    /// The peer sent FIN, with nothing queued before it.
+    Fin,
+    /// The connection failed (a reset).
+    Failed(io::Error),
+    /// This kind of stream cannot be peeked (a Windows named pipe).
+    Unknown,
 }
 
 /// How a wait ended.

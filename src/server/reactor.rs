@@ -47,9 +47,11 @@ use crate::gate::{ErasedGate, Gate, GateCell, guarded};
 use crate::id::WorkerId;
 use crate::info::{ConnectionInfo, Lane};
 use crate::limits::SizeClass;
-use crate::link::{ClockRef, Link, TlsNext, WakeSource, begin_turn};
+use crate::link::{ClockRef, Link, ParkSaw, TlsNext, WakeSource, begin_turn};
 use crate::proxy::ProxyFacts;
-use crate::session::{Input, Output, Phase, Session, SessionContext, SessionFactory, Step};
+use crate::session::{
+    Input, Output, ParkedFin, Phase, Session, SessionContext, SessionFactory, Step,
+};
 use crate::sys::{self, AsSock, KillSink, KillSlot};
 use crate::wheel::{Ticks, TimerId, Wheel};
 
@@ -120,6 +122,10 @@ enum Recv {
     None,
     /// Readiness only: no buffer.
     Zero,
+    /// A parked connection's watch for its peer's FIN or a failure, never bytes
+    /// (`ReadyDriver::watch_hangup`, D-250).
+    #[cfg(unix)]
+    Hangup,
     /// Into the session's input.
     Input,
     /// Into the TLS machine's input.
@@ -1187,6 +1193,10 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     if c.wait == Wait::Read {
                         return self.peer_closed(index);
                     }
+                    if matches!(c.wait, Wait::Park(_)) {
+                        // A receive that was out when the park began read the end.
+                        return self.parked_fin(index);
+                    }
                     return;
                 }
                 TlsNext::OutputBusy => {
@@ -1353,6 +1363,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             if let Some(reason) = self.control() {
                 return self.close(index, reason);
             }
+            if !matches!(step, Step::Park { .. }) {
+                self.end_watch(index);
+            }
             let Some(c) = self.conn(index) else { return };
             if c.closing.is_some() {
                 return;
@@ -1426,6 +1439,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                         continue;
                     }
                     self.release_idle(index);
+                    self.watch_park(index);
                     return self.arm_timer(index);
                 }
                 Step::Close => match self.flush(index, Wait::FlushClose) {
@@ -1473,6 +1487,93 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     }
 
     /// Input for the session: bytes read past a handshake first, then the socket.
+    /// A parked connection watches its socket for the peer's FIN or a reset and reads
+    /// nothing (D-250). On epoll and kqueue the watch completes on a hangup only, so
+    /// bytes the peer sends during the park never wake the worker. On IOCP a
+    /// zero-byte receive completes on bytes too: the peek after it decides, and the
+    /// park stops watching once bytes are known to be there.
+    fn watch_park(&mut self, index: u32) {
+        let Some(c) = self.conn(index) else { return };
+        if c.recv != Recv::None || c.closing.is_some() || !c.link.park_watches() {
+            // A receive that is already out reports through `on_receive`.
+            return;
+        }
+        let token = c.token;
+        #[cfg(unix)]
+        if self.driver.watch_hangup(token) {
+            if let Some(c) = self.conn(index) {
+                c.recv = Recv::Hangup;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if c.readable {
+                // Bytes are known to be there: a zero-byte receive would complete at
+                // once, and a FIN behind them cannot be seen until the next read.
+                return;
+            }
+            c.recv = Recv::Zero;
+            if self
+                .driver
+                .submit(Operation::ReceiveZero { token })
+                .is_err()
+            {
+                if let Some(c) = self.conn(index) {
+                    c.recv = Recv::None;
+                }
+            }
+        }
+    }
+
+    /// The park ended: its hangup watch is cancelled, so the next wait can receive.
+    /// The cancel completes as `Aborted`, which `on_receive` takes as nothing.
+    fn end_watch(&mut self, index: u32) {
+        #[cfg(unix)]
+        {
+            let Some(c) = self.conn(index) else { return };
+            if c.recv == Recv::Hangup && c.closing.is_none() {
+                let token = c.token;
+                let _ = self.driver.cancel(token, OperationKind::Receive);
+            }
+        }
+        #[cfg(windows)]
+        let _ = index;
+    }
+
+    /// The parked connection's socket reported readiness: `hangup` when the
+    /// readiness itself said the peer sent FIN or the connection failed.
+    fn parked_peer(&mut self, index: u32, hangup: bool) {
+        let Some(c) = self.conn(index) else { return };
+        let mut watch = true;
+        match c.link.park_look(hangup, &mut watch) {
+            ParkSaw::Nothing => {
+                // A zero-byte receive from before the park found bytes: from now on
+                // only a hangup wakes it.
+                #[cfg(unix)]
+                if !hangup {
+                    self.watch_park(index);
+                }
+            }
+            ParkSaw::Fin => self.parked_fin(index),
+            ParkSaw::Failed(reason) => self.close(index, reason),
+        }
+    }
+
+    /// The peer's FIN reached a parked session: `on_peer_closed_while_parked`, once.
+    fn parked_fin(&mut self, index: u32) {
+        let Some(c) = self.conn(index) else { return };
+        if c.link.park_fin {
+            return;
+        }
+        c.link.park_fin = true;
+        match self.call(index, |s, cx| s.on_peer_closed_while_parked(cx)) {
+            Some(ParkedFin::Next(step)) => self.run(index, step),
+            // Keep parking: the wait and its timer are unchanged.
+            Some(_) => {}
+            None => self.close(index, CloseReason::SessionPanicked),
+        }
+    }
+
     fn read(&mut self, index: u32) {
         let Some(c) = self.conn(index) else { return };
         // Under TLS the read-ahead went to the engine at attach (`Link::attach_tls`).
@@ -1871,6 +1972,20 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let closing = c.closing.is_some();
         let n = match done.result {
             Ok(n) => n,
+            #[cfg(unix)]
+            Err(OsErrorClass::Aborted) if kind == Recv::Hangup => {
+                // The park's watch, cancelled when the park ended.
+                if closing || wait == Wait::Closing || matches!(wait, Wait::Linger(_)) {
+                    return self.settle(index);
+                }
+                match wait {
+                    Wait::Read => self.read(index),
+                    // A new park began before the cancel came back: it watches now.
+                    Wait::Park(_) => self.watch_park(index),
+                    _ => {}
+                }
+                return;
+            }
             Err(class) => {
                 if let Some(b) = done.buffer {
                     self.give_back(index, kind, b);
@@ -1898,11 +2013,27 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     self.pool.put(b);
                 }
             }
+            #[cfg(unix)]
+            Recv::Hangup => {
+                if closing || wait == Wait::Closing || matches!(wait, Wait::Linger(_)) {
+                    return self.settle(index);
+                }
+                // The end of stream, at least, is there to read.
+                c.readable = true;
+                match wait {
+                    Wait::Park(_) => self.parked_peer(index, true),
+                    Wait::Read => self.read(index),
+                    _ => {}
+                }
+            }
             Recv::Zero => {
                 if closing {
                     return self.settle(index);
                 }
                 c.readable = true;
+                if matches!(wait, Wait::Park(_)) {
+                    return self.parked_peer(index, false);
+                }
                 if matches!(wait, Wait::Read) {
                     // Bytes are there: now a buffer is worth taking.
                     self.read(index);
@@ -1926,6 +2057,10 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     c.link.peer_closed = true;
                     if wait == Wait::Read {
                         return self.peer_closed(index);
+                    }
+                    if matches!(wait, Wait::Park(_)) {
+                        // A receive that was out when the park began read the end.
+                        return self.parked_fin(index);
                     }
                     return;
                 }
@@ -2526,6 +2661,13 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
         // A kill wins over whatever was about to happen.
         let reason = c.link.killed().map_or(reason, CloseReason::Killed);
+        #[cfg(unix)]
+        if c.recv == Recv::Hangup {
+            // A linger reads what the peer still sends: the park's watch makes way.
+            let token = c.token;
+            let _ = self.driver.cancel(token, OperationKind::Receive);
+        }
+        let Some(c) = self.conn(index) else { return };
         c.closing = Some(reason);
         // After a denial or during a soft kill an abortive reason still closes
         // gracefully, with the shorter linger, so the peer reads what was sent.

@@ -1425,6 +1425,7 @@ pub trait Session: Send + 'static {
     fn on_timeout(&mut self, cx: &mut SessionContext<'_>, which: TimeoutKind) -> Step { let _ = (cx, which); Step::Close }
     fn on_drain(&mut self, cx: &mut SessionContext<'_>) -> Step { let _ = cx; Step::Close }   // 0.8.0
     fn on_peer_closed(&mut self, cx: &mut SessionContext<'_>) -> Step { let _ = cx; Step::Close }
+    fn on_peer_closed_while_parked(&mut self, cx: &mut SessionContext<'_>) -> ParkedFin { let _ = cx; ParkedFin::KeepParking }   // 0.8.14
     fn on_denied(&mut self, code: u16, output: &mut Output) { let _ = (code, output); }
     fn on_close(&mut self, info: &ConnectionInfo, reason: CloseReason) { let _ = (info, reason); }
 }
@@ -1439,6 +1440,7 @@ pub trait Session: Send + 'static {
 | `on_timeout` | when a deadline passed that the session may handle (`Read`, `Write`, `Exchange`, `Park`, `Idle`). Returning `Close` or `Abort` closes with the timeout's own reason (`Idle`, `ReadTimeout`, `WriteTimeout`, `ExchangeDeadline`, `ParkDeadline`) and that reason's close style (graceful for `Idle`, abortive for the others); anything else re-arms with the same limits. The default returns `Close` | P0 | `0.3.0` |
 | `on_drain` | once, when a drain reaches the connection between exchanges (idle, nothing unread). `Close` (the default) flushes what it queued and closes with `Drained`, as before; any other step keeps the connection through the drain, and the session closes it itself or the drain deadline does (a WebSocket's 1001 Close; serve-net request 7, D-183) | P1 | `0.8.0` |
 | `on_peer_closed` | the peer sent FIN; the session may keep writing (half-close) | P1 | `0.3.0` |
+| `on_peer_closed_while_parked` | once per connection, when the peer sent FIN during a `Step::Park`. Nothing was read: the next `Read` delivers what the peer sent before its FIN, then the end of stream and `on_peer_closed`. `ParkedFin::KeepParking` (the default) goes on with the park to its deadline, as before; `ParkedFin::Next(step)` runs that step. A reset during a park closes the connection with `PeerReset` and calls no hook. Seen during the park on Linux (both drivers) and on the macOS and FreeBSD reactor, also behind bytes sent during the park; on the Windows reactor and on the blocking driver off Linux, a FIN or reset that comes with or after such bytes is seen when the connection reads again (D-250) | P1 | `0.8.14` |
 | `on_denied` | the gate denied a write and no byte of the current response has left yet; write the protocol's refusal for `code` (for example a 403, a WebSocket close 1008, a database error frame) into `output`; net-io sends it with one bounded attempt and closes abortively | P0 | `0.3.0` |
 | `on_close` | exactly once, with the one close reason | P0 | `0.3.0` |
 
@@ -1498,6 +1500,20 @@ pub enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Phase { #[default] Idle, Receiving, Sending }
 ```
+
+```rust
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ParkedFin {
+    #[default]
+    KeepParking,                            // the park goes on, deadline unchanged
+    Next(Step),                             // end the park and run this step
+}
+```
+
+`ParkedFin` is what `on_peer_closed_while_parked` returns. `Next(Park { until: None })` means the park timeout from now, as everywhere else. P1, Tier 3, `0.8.14`.
+
+During a park net-io reads nothing: bytes the peer sends wait in the kernel, so TCP holds back a peer that sends too much, as before. It watches the socket for the peer's FIN or a reset only: on epoll and kqueue a watch that completes on a hangup, never on bytes; on the blocking driver a `poll` for `POLLRDHUP` (Linux) or `POLLIN` (elsewhere) together with the worker's wake channel; on IOCP a zero-byte receive. A readiness costs one 1-byte `MSG_PEEK`, and once bytes are known to be there (off Linux and the BSD reactor), the park stops watching the socket, so bytes cannot wake the worker again (D-250).
 
 After `Step::Read`, net-io calls `on_data` again at once if the input changed since the last call (the session consumed bytes, or bytes arrived while it was writing); otherwise it waits for more bytes. So a session that consumed part of its input and returned `Write` sees the rest after the flush, and a session that consumed nothing and waits for more is not called in a loop.
 

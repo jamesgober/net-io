@@ -11,6 +11,32 @@
 
 ## [Unreleased]
 
+## [0.8.14] - 2027-01-01
+
+A parked connection hears its peer's FIN and a reset, and still reads nothing.
+Additive: every 0.8 program builds and behaves as before unless it overrides the
+new hook.
+
+### Added
+
+- `Session::on_peer_closed_while_parked` and `ParkedFin`: called once when the
+  peer sends FIN during a `Step::Park`. `ParkedFin::KeepParking` (default) goes
+  on with the park, so a half-closed client still gets its answer;
+  `ParkedFin::Next(step)` runs that step. Nothing is read: the next `Read`
+  delivers what the peer sent before its FIN, then the end of stream and
+  `on_peer_closed`.
+
+### Changed
+
+- A reset during a park closes the connection with `PeerReset` at once, not at
+  the park deadline.
+- During a park the socket is watched for a FIN or a reset only: bytes the peer
+  sends stay in the kernel, as before. On the Windows reactor and on the
+  blocking driver off Linux, a FIN or reset that comes with or after such bytes
+  is seen when the connection reads again.
+- Blocking driver: a park waits in `poll` on the socket and the worker's wake
+  channel instead of parking the thread.
+
 ## [0.8.13] - 2026-12-31
 
 On Linux the blocking driver now installs a signal handler by default, on the
@@ -968,7 +994,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.13...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.14...HEAD
+[0.8.14]: https://github.com/jamesgober/net-io/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/jamesgober/net-io/compare/v0.8.12...v0.8.13
 [0.8.12]: https://github.com/jamesgober/net-io/compare/v0.8.11...v0.8.12
 [0.8.11]: https://github.com/jamesgober/net-io/compare/v0.8.10...v0.8.11

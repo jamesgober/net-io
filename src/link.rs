@@ -16,10 +16,21 @@ use crate::info::{ConnectionInfo, GateTag, Transport};
 use crate::limits::Effective;
 use crate::rate::Rate;
 use crate::session::Phase;
-use crate::sys::{self, AsSock, Interest, KillSlot, Ready, SlotLease, Wake};
+use crate::sys::{self, AsSock, Interest, KillSlot, PeerState, Ready, SlotLease, Wake};
 use crate::tcp::Health;
 use crate::time::Clock;
 use crate::tls::{TlsError, TlsEvent, TlsFailure, TlsSession};
+
+/// What a parked connection's peer did (D-250).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkSaw {
+    /// Nothing to report: the park goes on.
+    Nothing,
+    /// The peer sent FIN; nothing was read.
+    Fin,
+    /// The connection failed (a reset); the reason is recorded.
+    Failed(CloseReason),
+}
 
 /// Where time comes from.
 #[derive(Clone)]
@@ -216,6 +227,10 @@ pub(crate) struct Link {
     pub(crate) response_started: bool,
     pub(crate) response_tag: Option<GateTag>,
     pub(crate) peer_closed: bool,
+    /// The peer's FIN was reported to a parked session (D-250): later parks do not
+    /// watch for it again. Not `peer_closed`, so the next read still delivers what
+    /// came before the FIN.
+    pub(crate) park_fin: bool,
     /// The first fatal condition seen; it becomes the close reason.
     pub(crate) terminal: Option<CloseReason>,
     likely_more: bool,
@@ -406,6 +421,7 @@ impl Link {
             response_started: false,
             response_tag: None,
             peer_closed: false,
+            park_fin: false,
             terminal: None,
             likely_more: false,
             wakeable: std::cell::Cell::new(false),
@@ -1146,6 +1162,63 @@ impl Link {
             return None;
         }
         Some(self.limits.denial_linger)
+    }
+
+    /// Whether a park watches the socket for the peer's FIN or failure: not after
+    /// the FIN was reported or read.
+    pub(crate) fn park_watches(&self) -> bool {
+        !self.park_fin && !self.peer_closed
+    }
+
+    /// Looks at a parked connection's socket after it reported readiness, reading
+    /// nothing (D-250). `hangup`: the readiness said a FIN or a failure came, even
+    /// behind bytes. Clears `watch` when the park must stop watching the socket, so
+    /// bytes the peer sends cannot wake it again.
+    pub(crate) fn park_look(&mut self, hangup: bool, watch: &mut bool) -> ParkSaw {
+        // A FIN already reported or read: nothing more to tell. A kill shuts the read
+        // side, which a peek reads as a FIN: the flag decides, before the peek and
+        // after it.
+        if !self.park_watches() || self.killed().is_some() {
+            *watch = false;
+            return ParkSaw::Nothing;
+        }
+        let saw = match self.stream.peer_state() {
+            PeerState::Fin => ParkSaw::Fin,
+            PeerState::Failed(e) => return self.park_failed(e),
+            PeerState::Bytes if hangup => match self.stream.take_failure() {
+                Some(e) => return self.park_failed(e),
+                None => ParkSaw::Fin,
+            },
+            PeerState::Bytes | PeerState::Quiet | PeerState::Unknown => ParkSaw::Nothing,
+        };
+        *watch = false;
+        if saw == ParkSaw::Fin && self.killed().is_some() {
+            return ParkSaw::Nothing;
+        }
+        saw
+    }
+
+    fn park_failed(&mut self, e: io::Error) -> ParkSaw {
+        let class = OsErrorClass::from_io(&e);
+        let _ = self.os_error("recv", e);
+        ParkSaw::Failed(self.reason_or(CloseReason::Io(class)))
+    }
+
+    /// One wait of a parked connection on the blocking pool (D-250): the peer's FIN
+    /// or failure while `watch` holds, the wake channel, or `timeout`. Nothing is
+    /// read. Without `watch` the thread parks, as before `0.8.14`; a wake unparks it.
+    pub(crate) fn park_wait(&mut self, watch: &mut bool, timeout: Duration) -> ParkSaw {
+        if *watch {
+            match self.wait(Interest::Hangup, timeout) {
+                Ok(Ready::Socket) => return self.park_look(sys::HANGUP_WAIT, watch),
+                Ok(Ready::Woken | Ready::TimedOut) => {}
+                // A stream that cannot be watched (a pipe): the wake alone.
+                Err(_) => *watch = false,
+            }
+            return ParkSaw::Nothing;
+        }
+        std::thread::park_timeout(timeout);
+        ParkSaw::Nothing
     }
 
     fn timed_out(&mut self, kind: TimeoutKind) -> NetError {

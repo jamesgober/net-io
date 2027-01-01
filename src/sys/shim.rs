@@ -40,9 +40,11 @@ pub enum Op {
     /// Writing received bytes into a file (`recv_file`: the `splice` from the pipe,
     /// and the positioned write).
     FileWrite,
+    /// A one-byte peek (`MSG_PEEK`): what a parked connection's peer did.
+    Peek,
 }
 
-const OPS: usize = 13;
+const OPS: usize = 14;
 
 /// Every site, for the test that each one has a call site and an injected-error test.
 #[cfg(test)]
@@ -60,6 +62,7 @@ const ALL: [Op; OPS] = [
     Op::SetOption,
     Op::Register,
     Op::FileWrite,
+    Op::Peek,
 ];
 
 /// What a matching call does instead.

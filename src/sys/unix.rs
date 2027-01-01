@@ -234,7 +234,9 @@ mod c {
     pub const TCP_KEEPCNT: c_int = 6;
     pub const MSG_DONTWAIT: c_int = 0x40;
     pub const MSG_NOSIGNAL: c_int = 0x4000;
+    pub const MSG_PEEK: c_int = 0x2;
     pub const POLLIN: c_short = 0x1;
+    pub const POLLRDHUP: c_short = 0x2000;
     pub const POLLOUT: c_short = 0x4;
     pub const POLLERR: c_short = 0x8;
     pub const POLLHUP: c_short = 0x10;
@@ -387,6 +389,7 @@ mod c {
     #[cfg(target_os = "freebsd")]
     pub const TCP_KEEPCNT: c_int = 1024;
     pub const MSG_DONTWAIT: c_int = 0x80;
+    pub const MSG_PEEK: c_int = 0x2;
     pub const POLLIN: c_short = 0x1;
     pub const POLLOUT: c_short = 0x4;
     pub const POLLERR: c_short = 0x8;
@@ -607,6 +610,8 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "send"]
     fn c_send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+    #[link_name = "recv"]
+    fn c_recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
     fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
     fn shutdown(fd: c_int, how: c_int) -> c_int;
@@ -2389,6 +2394,34 @@ pub(crate) fn recv(stream: &super::Stream, buf: &mut [u8]) -> io::Result<usize> 
     })
 }
 
+/// One byte peeked, never waiting and never consumed: `Ok(0)` is the peer's FIN
+/// with nothing queued before it, `Ok(1)` bytes queued, `WouldBlock` nothing yet,
+/// any other error the connection's failure (a reset).
+pub(crate) fn peek_one(stream: &super::Stream) -> io::Result<usize> {
+    #[cfg(any(test, net_io_shim))]
+    super::shim::check(super::shim::Op::Peek)?;
+    let fd = stream.sock().as_raw_fd();
+    let mut byte = 0u8;
+    retry_interrupted(|| {
+        // SAFETY: `fd` is the stream's descriptor, open for the call (`stream` is
+        // borrowed); `byte` is one writable byte. MSG_PEEK leaves it queued and
+        // MSG_DONTWAIT keeps a blocking socket from waiting.
+        let n = unsafe {
+            c_recv(
+                fd,
+                (&raw mut byte).cast::<c_void>(),
+                1,
+                c::MSG_PEEK | c::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n.unsigned_abs())
+        }
+    })
+}
+
 /// Sets the receive timeout used by `recv` (`None` = wait forever).
 pub(crate) fn set_recv_timeout(
     stream: &super::Stream,
@@ -2501,6 +2534,11 @@ pub(crate) fn wait(
     let events = match interest {
         Interest::Read => c::POLLIN,
         Interest::Write => c::POLLOUT,
+        // A FIN or a failure, never bytes alone.
+        #[cfg(target_os = "linux")]
+        Interest::Hangup => c::POLLRDHUP,
+        #[cfg(not(target_os = "linux"))]
+        Interest::Hangup => c::POLLIN,
     };
     let mut fds = [
         PollFd {
@@ -3472,6 +3510,9 @@ mod layout {
             assert_eq!(c::TCP_USER_TIMEOUT, libc::TCP_USER_TIMEOUT);
         }
         assert_eq!(c::MSG_DONTWAIT, libc::MSG_DONTWAIT);
+        assert_eq!(c::MSG_PEEK, libc::MSG_PEEK);
+        #[cfg(target_os = "linux")]
+        assert_eq!(c::POLLRDHUP, libc::POLLRDHUP);
         assert_eq!(c::POLLIN, libc::POLLIN);
         assert_eq!(c::POLLOUT, libc::POLLOUT);
         assert_eq!(c::POLLERR, libc::POLLERR);

@@ -920,6 +920,19 @@ pub(crate) fn recv(stream: &super::Stream, buf: &mut [u8]) -> io::Result<usize> 
     })
 }
 
+/// One byte peeked, never consumed, on a non-blocking socket: `Ok(0)` is the peer's
+/// FIN with nothing queued before it, `Ok(1)` bytes queued, `WouldBlock` nothing yet,
+/// any other error the connection's failure (a reset). A pipe cannot be peeked
+/// here: `Unsupported`.
+pub(crate) fn peek_one(stream: &super::Stream) -> io::Result<usize> {
+    #[cfg(any(test, net_io_shim))]
+    super::shim::check(super::shim::Op::Peek)?;
+    match stream.tcp() {
+        Some(s) => retry_interrupted(|| s.peek(&mut [0u8; 1])),
+        None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
 /// Not used on Windows: waits carry the timeout instead.
 pub(crate) fn set_recv_timeout(
     _stream: &super::Stream,
@@ -1271,7 +1284,7 @@ pub(crate) fn wait(
     #[cfg(any(test, net_io_shim))]
     super::shim::check(super::shim::Op::Wait)?;
     let events = match interest {
-        Interest::Read => c::POLLRDNORM,
+        Interest::Read | Interest::Hangup => c::POLLRDNORM,
         Interest::Write => c::POLLWRNORM,
     };
     let mut fds = [
@@ -2684,12 +2697,21 @@ mod layout {
             );
             assert_eq!(woken.unwrap(), i == 3, "wake {i}");
         }
-        let left = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .count();
-        assert_eq!(left, 0, "a wake left its socket file behind");
+        // Other tests in this process make wakes meanwhile, and each one's file
+        // lives for the microseconds its pairs take to connect: a file this test
+        // left behind is still there after them.
+        let left = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while left() > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(left(), 0, "a wake left its socket file behind");
     }
 
     #[test]
