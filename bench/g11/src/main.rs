@@ -5,6 +5,7 @@
 //! ```text
 //! g11-bench proxy <listen> <origin> <workers> <cross|own> [reuse-port]
 //! g11-bench sum <listen> <origin> <workers>
+//! g11-bench lean <listen> <origin> <workers>
 //! g11-bench layers <origin>
 //! g11-bench serve-net <listen> <workers>
 //! ```
@@ -408,11 +409,13 @@ fn main() {
             proxy(addr(1), addr(2), number(3), own, reuse);
         }
         Some("serve-net") => serve_net(addr(1), number(2)),
-        Some("sum") => sum::proxy(addr(1), addr(2), number(3)),
+        Some("sum") => sum::proxy(addr(1), addr(2), number(3), false),
+        Some("lean") => sum::proxy(addr(1), addr(2), number(3), true),
         Some("layers") => sum::layers(addr(1)),
         _ => {
             eprintln!("g11-bench proxy <listen> <origin> <workers> <cross|own> [reuse-port]");
             eprintln!("g11-bench sum <listen> <origin> <workers>");
+            eprintln!("g11-bench lean <listen> <origin> <workers>");
             eprintln!("g11-bench layers <origin>");
             eprintln!("g11-bench serve-net <listen> <workers>");
             std::process::exit(2);

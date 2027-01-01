@@ -18,7 +18,10 @@
 #   own         as above
 #   sum         own with http-net parsing both sides and proxy-net's route,
 #               pick, and request and response rewrites
-#   *-chunked   the same two proxies, with the origin's answer chunked
+#   lean        sum with no allocation per request (see src/sum.rs)
+#   *-chunked   the same proxies, with the origin's answer chunked
+# and after the rows: allocations per request (perf uprobes on libc's
+# malloc, calloc and realloc) and a profile by function of sum and lean.
 #
 # Beside each row: context switches and system calls per request of the
 # target's own processes, counted over the measured run. System calls come
@@ -73,13 +76,19 @@ PORT[own]=8091
 "$BIN" sum 127.0.0.1:8094 127.0.0.1:9000 4 > /tmp/g11/logs/sum.0 2>&1 & PIDS[sum]=$!
 ALL+=("${PIDS[sum]}")
 PORT[sum]=8094
+"$BIN" lean 127.0.0.1:8095 127.0.0.1:9000 4 > /tmp/g11/logs/lean.0 2>&1 & PIDS[lean]=$!
+ALL+=("${PIDS[lean]}")
+PORT[lean]=8095
 PORT[nginx-chunked]=8081
 PORT[sum-chunked]=8094
+PORT[lean-chunked]=8095
 PIDS[sum-chunked]="${PIDS[sum]}"
+PIDS[lean-chunked]="${PIDS[lean]}"
 URLPATH[nginx-chunked]=/chunked
 URLPATH[sum-chunked]=/chunked
-STARTED=(nginx own sum)
-LATER=(nginx-chunked sum-chunked)
+URLPATH[lean-chunked]=/chunked
+STARTED=(nginx own sum lean)
+LATER=(nginx-chunked sum-chunked lean-chunked)
 else
 "$BIN" proxy 127.0.0.1:8090 127.0.0.1:9000 4 cross > /tmp/g11/logs/cross.0 2>&1 & PIDS[cross]=$!
 ALL+=("${PIDS[cross]}")
@@ -118,12 +127,14 @@ if [ "$SET" = sum ]; then
     curl -s --max-time 3 -D - -o /dev/null "http://127.0.0.1:8081$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
     echo
   done
-  echo "And through sum:"
+  for port in 8094 8095; do
+  echo "And through :$port:"
   for p in / /chunked; do
     printf '%s: ' "$p"
-    curl -s --max-time 3 -D - -o /dev/null "http://127.0.0.1:8094$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
-    printf 'body "%s"' "$(curl -s --max-time 3 "http://127.0.0.1:8094$p")"
+    curl -s --max-time 3 -D - -o /dev/null "http://127.0.0.1:$port$p" | tr -d '\r' | grep -v '^$' | tr '\n' '|'
+    printf ' body "%s"' "$(curl -s --max-time 3 "http://127.0.0.1:$port$p")"
     echo
+  done
   done
   echo
 fi
@@ -199,7 +210,7 @@ for r in $(seq 1 "$REPEATS"); do
         [ -n "$calls" ] && sc=$(awk -v s="$calls" -v n="$total" 'BEGIN {printf "%.2f", s / n}')
       fi
       spread="-"
-      if [ "$t" = reuseport ] || [ "$t" = cross ] || [ "$t" = own ] || [ "$t" = sum ]; then
+      if [ "$t" = reuseport ] || [ "$t" = cross ] || [ "$t" = own ] || [ "$t" = sum ] || [ "$t" = lean ]; then
         read -r -a b <<< "$before_acc"
         read -r -a a <<< "$after_acc"
         spread=""
@@ -252,3 +263,60 @@ for t in "${TARGETS[@]}"; do
     echo "| (strace gave nothing) | - | - |"
   fi
 done
+
+if [ "$SET" = sum ]; then
+  echo
+  echo "## Allocations per request (perf uprobes on libc malloc, calloc, realloc; 64 connections, 5 s; the probes slow the target, so read these per request, not as speed)"
+  echo
+  LIBC=$(ldd "$BIN" | awk '/libc\.so\.6/ {print $3}')
+  sudo -n perf probe -q -x "$LIBC" --add malloc --add calloc --add realloc 2>/dev/null
+  EVENTS=$(sudo -n perf probe -l 2>/dev/null | awk '{print $1}' | grep -E ':(malloc|calloc|realloc)$' | paste -sd, -)
+  if [ -z "$EVENTS" ]; then
+    echo "(uprobes not available here)"
+  else
+    echo "| target | requests | malloc / req | calloc / req | realloc / req | all / req |"
+    echo "|---|---:|---:|---:|---:|---:|"
+    for t in nginx own sum lean; do
+      # shellcheck disable=SC2086
+      pids=(${PIDS[$t]})
+      plist=$(echo "${pids[@]}" | tr ' ' ',')
+      rm -f /tmp/g11/allocs.txt
+      out=$(sudo -n perf stat -e "$EVENTS" -x, -o /tmp/g11/allocs.txt -p "$plist" -- \
+        wrk -t2 -c64 -d5s "http://127.0.0.1:${PORT[$t]}/" 2>&1)
+      total=$(echo "$out" | awk '/requests in/ {print $1}')
+      awk -F, -v n="${total:-0}" -v t="$t" '
+        $3 ~ /:malloc$/ {m = $1} $3 ~ /:calloc$/ {c = $1} $3 ~ /:realloc$/ {r = $1}
+        END {
+          if (n > 0) printf "| %s | %d | %.2f | %.2f | %.2f | %.2f |\n", t, n, m / n, c / n, r / n, (m + c + r) / n
+          else printf "| %s | 0 | - | - | - | - |\n", t
+        }' /tmp/g11/allocs.txt
+    done
+  fi
+  sudo -n perf probe -q --del 'probe_libc:*' 2>/dev/null
+
+  for t in sum lean; do
+    echo
+    echo "## Profile of $t by function (perf record, 64 connections, 5 s, all of the target's threads)"
+    # shellcheck disable=SC2086
+    pids=(${PIDS[$t]})
+    plist=$(echo "${pids[@]}" | tr ' ' ',')
+    sudo -n perf record -q -F 1999 -o "/tmp/g11/perf.$t.data" -p "$plist" -- sleep 5 2>/dev/null &
+    REC=$!
+    wrk -t2 -c64 -d6s "http://127.0.0.1:${PORT[$t]}/" > /dev/null 2>&1
+    wait "$REC" 2>/dev/null
+    echo
+    echo "By object:"
+    echo
+    echo '```text'
+    sudo -n perf report -i "/tmp/g11/perf.$t.data" --stdio --no-children --sort dso 2>/dev/null \
+      | grep -v '^#' | grep -v '^$' | head -8
+    echo '```'
+    echo
+    echo "By function (0.5% and up):"
+    echo
+    echo '```text'
+    sudo -n perf report -i "/tmp/g11/perf.$t.data" --stdio --no-children --sort dso,symbol \
+      --percent-limit 0.5 2>/dev/null | grep -v '^#' | grep -v '^$' | head -60
+    echo '```'
+  done
+fi

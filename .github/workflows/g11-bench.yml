@@ -37,6 +37,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common
           sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
           sudo perf stat -e raw_syscalls:sys_enter -- true
       - name: Build
         run: cargo build --release --manifest-path bench/g11/Cargo.toml
