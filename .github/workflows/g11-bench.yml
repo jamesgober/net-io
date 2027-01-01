@@ -45,14 +45,23 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/jamesgober/proxy-net /tmp/proxy-net
           cd /tmp/proxy-net && cargo bench --bench core | tee /tmp/core.txt
+      - name: Each layer of the forwarder alone (one thread, canned bytes)
+        continue-on-error: true
+        run: bench/g11/target/release/g11-bench layers 127.0.0.1:9000 | tee layers.md
       - name: Run
         shell: bash
-        run: bash bench/g11/run.sh 10 3 16 64 256 | tee results.md
+        # G11_SET: "plain" (cross, own, reuseport, serve-net) or "sum" (own
+        # with the HTTP and proxy layers, against nginx setting the same fields).
+        run: G11_SET=sum bash bench/g11/run.sh 10 3 16 64 256 | tee results.md
       - name: Summary
         if: always()
         run: |
           {
             cat results.md
+            echo
+            echo "## Each layer alone (ns per request)"
+            echo
+            cat layers.md 2>/dev/null || echo "(did not run)"
             echo
             echo "## proxy-net core, same runner (ns per operation)"
             echo
@@ -67,4 +76,5 @@ jobs:
           name: g11-bench
           path: |
             results.md
+            layers.md
             core.txt

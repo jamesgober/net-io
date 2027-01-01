@@ -13,6 +13,13 @@
 #   reuseport   the prototype as 4 processes of 1 worker behind SO_REUSEPORT
 #   serve-net   serve-net answering a fixed page itself (a floor: no upstream)
 #
+# With G11_SET=sum instead (the sum of the layers):
+#   nginx       nginx, 4 workers, setting the six fields proxy-net's rewrite writes
+#   own         as above
+#   sum         own with http-net parsing both sides and proxy-net's route,
+#               pick, and request and response rewrites
+#   *-chunked   the same two proxies, with the origin's answer chunked
+#
 # Beside each row: context switches and system calls per request of the
 # target's own processes, counted over the measured run. System calls come
 # from `perf stat` when it works here; a separate `strace -c` pass at the
@@ -48,14 +55,32 @@ mkdir -p /tmp/g11/origin /tmp/g11/proxy /tmp/g11/logs
 nginx -p /tmp/g11/origin -e /tmp/g11/origin/error.log -c "$PWD/origin.conf" & ALL+=($!)
 wait_port 9000 || { echo "the origin did not start"; exit 2; }
 
-declare -A PORT PIDS
+SET="${G11_SET:-plain}"
+declare -A PORT PIDS URLPATH
 PORT[direct]=9000
 PIDS[direct]=""
 
-nginx -p /tmp/g11/proxy -e /tmp/g11/proxy/error.log -c "$PWD/nginx.conf" & NGINX=$!
+NGINX_CONF=nginx.conf
+[ "$SET" = sum ] && NGINX_CONF=nginx-sum.conf
+nginx -p /tmp/g11/proxy -e /tmp/g11/proxy/error.log -c "$PWD/$NGINX_CONF" & NGINX=$!
 ALL+=("$NGINX")
 PORT[nginx]=8081
 
+if [ "$SET" = sum ]; then
+"$BIN" proxy 127.0.0.1:8091 127.0.0.1:9000 4 own > /tmp/g11/logs/own.0 2>&1 & PIDS[own]=$!
+ALL+=("${PIDS[own]}")
+PORT[own]=8091
+"$BIN" sum 127.0.0.1:8094 127.0.0.1:9000 4 > /tmp/g11/logs/sum.0 2>&1 & PIDS[sum]=$!
+ALL+=("${PIDS[sum]}")
+PORT[sum]=8094
+PORT[nginx-chunked]=8081
+PORT[sum-chunked]=8094
+PIDS[sum-chunked]="${PIDS[sum]}"
+URLPATH[nginx-chunked]=/chunked
+URLPATH[sum-chunked]=/chunked
+STARTED=(nginx own sum)
+LATER=(nginx-chunked sum-chunked)
+else
 "$BIN" proxy 127.0.0.1:8090 127.0.0.1:9000 4 cross > /tmp/g11/logs/cross.0 2>&1 & PIDS[cross]=$!
 ALL+=("${PIDS[cross]}")
 PORT[cross]=8090
@@ -72,13 +97,35 @@ PORT[reuseport]=8092
 "$BIN" serve-net 127.0.0.1:8093 4 > /tmp/g11/logs/serve-net.0 2>&1 & PIDS[serve-net]=$!
 ALL+=("${PIDS[serve-net]}")
 PORT[serve-net]=8093
+STARTED=(nginx cross own reuseport serve-net)
+LATER=()
+fi
 
 TARGETS=(direct)
-for t in nginx cross own reuseport serve-net; do
+for t in "${STARTED[@]}"; do
   if wait_port "${PORT[$t]}"; then TARGETS+=("$t"); else echo "$t did not start"; fi
+done
+for t in "${LATER[@]}"; do
+  if wait_port "${PORT[$t]}"; then TARGETS+=("$t"); fi
 done
 sleep 1
 PIDS[nginx]="$NGINX $(pgrep -P "$NGINX" | tr '\n' ' ')"
+PIDS[nginx-chunked]="${PIDS[nginx]}"
+if [ "$SET" = sum ]; then
+  echo "The origin's two answers, through nginx:"
+  for p in / /chunked; do
+    printf '%s: ' "$p"
+    curl -s -D - -o /dev/null "http://127.0.0.1:8081$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
+    echo
+  done
+  echo "And through sum:"
+  for p in / /chunked; do
+    printf '%s: ' "$p"
+    curl -s -D - -o /dev/null "http://127.0.0.1:8094$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
+    echo
+  done
+  echo
+fi
 PIDS[direct]="$(pgrep -f 'nginx.*origin.conf' | tr '\n' ' ')"
 
 switches() { # pids: context switches of every thread, summed
@@ -118,12 +165,13 @@ for r in $(seq 1 "$REPEATS"); do
       port="${PORT[$t]}"
       # shellcheck disable=SC2086
       pids=(${PIDS[$t]})
-      wrk -t2 -c"$c" -d2s "http://127.0.0.1:$port/" > /dev/null 2>&1
+      url="http://127.0.0.1:$port${URLPATH[$t]:-/}"
+      wrk -t2 -c"$c" -d2s "$url" > /dev/null 2>&1
       before_acc="$(accepted "$t")"
       before=$(switches "${pids[@]}")
       perf_out=/tmp/g11/perf.txt
       rm -f "$perf_out"
-      load=(wrk -t2 -c"$c" -d"${SECS}s" --latency "http://127.0.0.1:$port/")
+      load=(wrk -t2 -c"$c" -d"${SECS}s" --latency "$url")
       if [ -n "$PERF" ] && [ "${#pids[@]}" -gt 0 ]; then
         # Counts the target's processes for exactly as long as wrk runs.
         out=$(sudo -n perf stat -e raw_syscalls:sys_enter -x, -o "$perf_out" \
@@ -150,15 +198,17 @@ for r in $(seq 1 "$REPEATS"); do
         [ -n "$calls" ] && sc=$(awk -v s="$calls" -v n="$total" 'BEGIN {printf "%.2f", s / n}')
       fi
       spread="-"
-      if [ "$t" = reuseport ] || [ "$t" = cross ] || [ "$t" = own ]; then
+      if [ "$t" = reuseport ] || [ "$t" = cross ] || [ "$t" = own ] || [ "$t" = sum ]; then
         read -r -a b <<< "$before_acc"
         read -r -a a <<< "$after_acc"
         spread=""
         for i in "${!a[@]}"; do spread="$spread $(( ${a[$i]:-0} - ${b[$i]:-0} ))"; done
       fi
       pct="-"
-      if [ -n "${RPS[nginx]:-}" ] && [ "$t" != nginx ]; then
-        pct=$(awk -v x="${rps:-0}" -v n="${RPS[nginx]}" 'BEGIN {if (n > 0) printf "%.0f%%", 100 * x / n}')
+      ref=nginx
+      case "$t" in *-chunked) ref=nginx-chunked ;; esac
+      if [ -n "${RPS[$ref]:-}" ] && [ "$t" != "$ref" ]; then
+        pct=$(awk -v x="${rps:-0}" -v n="${RPS[$ref]}" 'BEGIN {if (n > 0) printf "%.0f%%", 100 * x / n}')
       fi
       echo "| $r | $c | $t | ${rps:-0} | $pct | ${p50:--} | ${p99:--} | $errs | $sw | $sc | ${spread# } |"
     done
@@ -171,6 +221,7 @@ echo
 echo "## System calls by name (strace -c, 64 connections, 5 s; strace slows the target, so read these per request, not as speed)"
 for t in "${TARGETS[@]}"; do
   [ "$t" = direct ] && continue
+  case "$t" in *-chunked) continue ;; esac
   # shellcheck disable=SC2086
   pids=(${PIDS[$t]})
   args=()
