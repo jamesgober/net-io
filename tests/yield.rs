@@ -251,11 +251,22 @@ fn test_a_thousand_yielders_share_a_worker_with_an_echo() {
         .expect("limits");
     let s = server(DriverKind::Reactor, &shared, limits);
     let a = addr(&s);
+    // The busy worker accepts only between passes, so the clients connect in
+    // batches the listen queue holds: a full queue resets the next connect on
+    // FreeBSD (`net.inet.tcp.syncache.rst_on_sock_fail`).
     let mut yielders = Vec::new();
-    for _ in 0..n {
+    for i in 0..n {
         let mut c = connect(a);
         c.write_all(b"y\n").expect("send");
         yielders.push(c);
+        if (i + 1) % 64 == 0 {
+            assert!(
+                eventually(WAIT, || shared.started.load(Ordering::Relaxed) > i),
+                "{} of {} yielders started",
+                shared.started.load(Ordering::Relaxed),
+                i + 1
+            );
+        }
     }
     assert!(
         eventually(WAIT, || shared.started.load(Ordering::Relaxed) == n),
