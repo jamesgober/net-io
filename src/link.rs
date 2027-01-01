@@ -2114,7 +2114,13 @@ impl Link {
             Err(e) => return Err(NetError::from_os("poll", e)),
         }
         if self.stream.tcp().is_none() {
-            return Ok(Health::Readable);
+            // A Unix socket peeks as TCP does; a pipe cannot peek (`Unknown`).
+            return match self.stream.peer_state() {
+                PeerState::Fin => Ok(Health::PeerClosed),
+                PeerState::Quiet => Ok(Health::Open),
+                PeerState::Bytes | PeerState::Unknown => Ok(Health::Readable),
+                PeerState::Failed(e) => Err(self.os_error("recv", e)),
+            };
         }
         let mut one = [0u8; 1];
         match self.stream.peek(&mut one) {
@@ -2649,6 +2655,40 @@ impl Link {
         }
         let Link { stream, .. } = self;
         Some(stream)
+    }
+
+    /// Gives the socket up to its owner as it is (`UnixConnection::into_std_if`):
+    /// nothing written, shut down, or read, and no kill can reach it afterwards.
+    /// `Err` gives the link back, unchanged for its owner, when it was killed or
+    /// failed, or when TLS runs on it or bytes were read ahead (they would be lost).
+    // The link goes back to its owner unchanged, by value, as `Server::adopt`'s
+    // caller gets its refusal; a `Box` would allocate for nothing.
+    #[cfg(all(unix, feature = "local"))]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn give_up(mut self) -> Result<sys::Stream, (Link, NetError)> {
+        if let Err(e) = self.check_terminal() {
+            return Err((self, e));
+        }
+        if self.tls.is_some() || self.pending.is_some() {
+            let e = NetError::InvalidConfig {
+                field: "connection",
+                reason: crate::error::ConfigReason::Inconsistent,
+            };
+            return Err((self, e));
+        }
+        // No kill can start after this; one that landed since the check has shut
+        // the read side, so the link stays its owner's and reports the kill.
+        if let Some(reason) = self.slot.begin_close() {
+            let e = self.fail(CloseReason::Killed(reason), NetError::Killed { reason });
+            return Err((self, e));
+        }
+        if let Some(mut gate) = self.gate.take() {
+            gate.close(&self.info, CloseReason::SessionClosed);
+        }
+        // The lease drops here and uninstalls the slot: a kill handle kept
+        // elsewhere no longer matches it.
+        let Link { stream, .. } = self;
+        Ok(stream)
     }
 
     pub(crate) fn finish(self, reason: CloseReason) -> CloseReason {

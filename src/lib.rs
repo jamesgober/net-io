@@ -188,9 +188,9 @@ pub use inherit::fastcgi_listener;
 pub use inherit::{InheritError, InheritedListener, systemd, systemd_named};
 pub use limits::{Limits, LimitsBuilder, MinRate, Pressure, SizeClass, descriptor_limit};
 #[cfg(all(unix, feature = "local"))]
-pub use local::{Descriptors, UnixConnection, UnixListener};
+pub use local::{Descriptors, IntoStdFailed, UnixConnection, UnixListener};
 #[cfg(feature = "local")]
-pub use local::{LocalConnection, LocalListener};
+pub use local::{LocalConnection, LocalListener, UnixConnectOptions};
 #[cfg(all(windows, feature = "local"))]
 pub use local_windows::{UnixConnection, UnixListener};
 pub use memory::release_free_memory;

@@ -47,8 +47,53 @@ use crate::sys::{self, Interest, KillSlot, Ready};
 use crate::tcp::{ListenerInfo, TcpConnection};
 
 /// How long `connect` waits for a listener whose backlog is full.
-#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Options for [`UnixConnection::connect_with`].
+///
+/// ```
+/// use std::time::Duration;
+/// let options = net_io::UnixConnectOptions::new().timeout(Duration::from_millis(250));
+/// # let _ = options;
+/// ```
+#[must_use]
+#[derive(Clone, Debug)]
+pub struct UnixConnectOptions {
+    pub(crate) timeout: Duration,
+    pub(crate) limits: Limits,
+}
+
+impl Default for UnixConnectOptions {
+    fn default() -> UnixConnectOptions {
+        UnixConnectOptions {
+            timeout: CONNECT_TIMEOUT,
+            limits: Limits::default(),
+        }
+    }
+}
+
+impl UnixConnectOptions {
+    /// Timeout 10 s, default limits: what [`UnixConnection::connect`] uses.
+    pub fn new() -> UnixConnectOptions {
+        UnixConnectOptions::default()
+    }
+
+    /// How long the connect may wait for a listener whose backlog is full (held
+    /// to at most 365 days; zero is refused by `connect_with`). Linux waits for a
+    /// full backlog; macOS and FreeBSD refuse at once (`NotFound`, as nobody
+    /// listening). Windows takes no send timeout on a connect, so this is not used
+    /// there.
+    pub fn timeout(mut self, total: Duration) -> UnixConnectOptions {
+        self.timeout = crate::time::bounded(total);
+        self
+    }
+
+    /// Limits for the connection.
+    pub fn limits(mut self, limits: Limits) -> UnixConnectOptions {
+        self.limits = limits;
+        self
+    }
+}
 
 /// Descriptors received with [`UnixConnection::recv_descriptors`]: up to 64,
 /// owned, close-on-exec. Descriptors not taken are closed when this is dropped
@@ -405,7 +450,12 @@ impl UnixListener {
                         credentials,
                         Instant::now(),
                     );
-                    let conn = UnixConnection::from_stream(stream, info.clone(), Phase::Idle);
+                    let conn = UnixConnection::from_stream(
+                        stream,
+                        info.clone(),
+                        Phase::Idle,
+                        &Limits::default(),
+                    );
                     return Ok(Some((conn, info)));
                 }
                 Accepted::Skipped(_) => continue,
@@ -890,6 +940,35 @@ impl UnixConnection {
     /// `NotFound` (no socket, or nobody listening), `PermissionDenied`,
     /// `TimedOut { kind: Connect }`, `PathTooLong`, `InvalidConfig { field: "path" }`, `Os`.
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<UnixConnection, NetError> {
+        UnixConnection::connect_with(path, UnixConnectOptions::new())
+    }
+
+    /// Connects with `options`: the connect waits at most their timeout for a
+    /// listener whose backlog is full, and the connection has their limits.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use net_io::{UnixConnectOptions, UnixConnection};
+    /// let options = UnixConnectOptions::new().timeout(Duration::from_millis(250));
+    /// let conn = UnixConnection::connect_with("/run/app/upstream.sock", options)?;
+    /// # let _ = conn;
+    /// # Ok::<(), net_io::NetError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`UnixConnection::connect`]; `TimedOut { kind: Connect }` once the
+    /// timeout passes; `InvalidConfig { field: "timeout" }` for a zero timeout.
+    pub fn connect_with<P: AsRef<Path>>(
+        path: P,
+        options: UnixConnectOptions,
+    ) -> Result<UnixConnection, NetError> {
+        if options.timeout.is_zero() {
+            return Err(NetError::InvalidConfig {
+                field: "timeout",
+                reason: ConfigReason::Zero,
+            });
+        }
         let path = path.as_ref();
         let bytes = path_bytes(path)?;
         let shared = Arc::new(UnixPath::new(bytes).ok_or(NetError::PathTooLong {
@@ -898,7 +977,7 @@ impl UnixConnection {
         let sock = sys::unix_socket().map_err(|e| NetError::from_os("socket", e))?;
         let stream = std::os::unix::net::UnixStream::from(sock);
         stream
-            .set_write_timeout(Some(CONNECT_TIMEOUT))
+            .set_write_timeout(Some(options.timeout))
             .map_err(|e| NetError::from_os("setsockopt", e))?;
         if let Err(e) = sys::unix_connect(stream.as_fd(), bytes) {
             return Err(match e.kind() {
@@ -926,15 +1005,21 @@ impl UnixConnection {
             credentials_of(&stream),
             Instant::now(),
         );
-        Ok(UnixConnection::from_stream(stream, info, Phase::Receiving))
+        Ok(UnixConnection::from_stream(
+            stream,
+            info,
+            Phase::Receiving,
+            &options.limits,
+        ))
     }
 
     fn from_stream(
         stream: std::os::unix::net::UnixStream,
         info: ConnectionInfo,
         phase: Phase,
+        limits: &Limits,
     ) -> UnixConnection {
-        let limits = Arc::new(Limits::default().effective(DriverKind::Blocking));
+        let limits = Arc::new(limits.effective(DriverKind::Blocking));
         UnixConnection {
             inner: TcpConnection::from_link(Link::new(
                 sys::Stream::Unix(stream),
@@ -1053,6 +1138,108 @@ impl UnixConnection {
         self.inner.set_exchange_deadline(at);
     }
 
+    /// Whether the connection is still usable, without reading: `Open` (quiet),
+    /// `Readable` (bytes queued), `PeerClosed` (the peer closed with nothing queued
+    /// before it). For a pool: reuse a connection only when this says `Open`.
+    ///
+    /// # Errors
+    ///
+    /// As [`TcpConnection::probe`].
+    pub fn probe(&mut self) -> Result<crate::tcp::Health, NetError> {
+        self.inner.probe()
+    }
+
+    /// Gives the connection up as a standard [`UnixStream`](std::os::unix::net::UnixStream),
+    /// once `allow` has accepted the peer's credentials (read when the connection
+    /// was made, as [`UnixConnection::peer_credentials`] returns them). For code
+    /// that needs what a connection with one owner cannot do, such as a reader and
+    /// a writer on two threads through `try_clone`.
+    ///
+    /// The check is not optional: there is no other way to the stream, so a peer
+    /// nobody checked never reaches code that takes it.
+    ///
+    /// The stream is returned in blocking mode with no read or write timeout, as
+    /// `UnixStream::connect` returns one. Nothing is written, shut down, or read on
+    /// the way out. From then on net-io's limits, deadlines, and kill handles no
+    /// longer apply to it: a [`KillHandle`] taken earlier does nothing (it can never
+    /// act on the descriptor the stream now owns).
+    ///
+    /// ```no_run
+    /// use net_io::UnixConnection;
+    /// let service_uid = 990; // the account the upstream runs as
+    /// let conn = UnixConnection::connect("/run/app/upstream.sock")?;
+    /// let stream = conn.into_std_if(|peer| peer.uid == Some(service_uid))?;
+    /// let reader = stream.try_clone()?;
+    /// # let _ = reader;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The connection comes back in [`IntoStdFailed`] with `PermissionDenied {
+    /// what: "peer credentials" }` when `allow` refused, `Unsupported` when the OS
+    /// did not report credentials, `InvalidConfig { field: "connection" }` when
+    /// bytes were already read ahead (they would be lost), `Killed` or `Closed`.
+    /// `Os` when the stream's mode could not be set; then the socket is closed and
+    /// there is no connection to give back.
+    // A refusal gives the connection back by value, unchanged, as
+    // `build_or_give_back` gives its sockets back.
+    #[allow(clippy::result_large_err)]
+    pub fn into_std_if<F>(
+        mut self,
+        allow: F,
+    ) -> Result<std::os::unix::net::UnixStream, IntoStdFailed>
+    where
+        F: FnOnce(&PeerCredentials) -> bool,
+    {
+        let refuse = |conn: UnixConnection, error: NetError| IntoStdFailed {
+            error,
+            conn: Some(conn),
+        };
+        let credentials = match self.peer_credentials() {
+            Ok(c) => c,
+            Err(e) => return Err(refuse(self, e)),
+        };
+        if !allow(&credentials) {
+            let e = NetError::PermissionDenied {
+                what: "peer credentials",
+            };
+            return Err(refuse(self, e));
+        }
+        let Some(link) = self.inner.take_link() else {
+            return Err(refuse(self, NetError::Closed));
+        };
+        let stream = match link.give_up() {
+            Ok(stream) => stream,
+            Err((link, e)) => {
+                let conn = UnixConnection {
+                    inner: TcpConnection::from_link(link),
+                };
+                return Err(refuse(conn, e));
+            }
+        };
+        let Some(stream) = stream.into_unix() else {
+            // A UnixConnection's link always holds a Unix stream.
+            return Err(IntoStdFailed {
+                error: NetError::Closed,
+                conn: None,
+            });
+        };
+        let mode = stream
+            .set_nonblocking(false)
+            .map_err(|e| NetError::from_os("ioctl", e))
+            .and_then(|()| {
+                stream
+                    .set_read_timeout(None)
+                    .and_then(|()| stream.set_write_timeout(None))
+                    .map_err(|e| NetError::from_os("setsockopt", e))
+            });
+        match mode {
+            Ok(()) => Ok(stream),
+            Err(error) => Err(IntoStdFailed { error, conn: None }),
+        }
+    }
+
     /// The peer's process, user, and group, as read when the connection was made.
     ///
     /// # Errors
@@ -1140,6 +1327,40 @@ impl std::fmt::Debug for UnixConnection {
         f.debug_struct("UnixConnection")
             .field("info", self.inner.info())
             .finish()
+    }
+}
+
+/// What [`UnixConnection::into_std_if`] returns when it does not give the stream
+/// up: the reason, and the connection, still usable as before, when there is one.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct IntoStdFailed {
+    /// Why the stream was not given up.
+    pub error: NetError,
+    /// The connection, as it was; `None` when the socket was closed (its mode
+    /// could not be set after it was given up).
+    pub conn: Option<UnixConnection>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for IntoStdFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for IntoStdFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+#[cfg(unix)]
+impl From<IntoStdFailed> for NetError {
+    /// The error alone; the connection, if any, closes.
+    fn from(failed: IntoStdFailed) -> NetError {
+        failed.error
     }
 }
 

@@ -151,6 +151,15 @@ impl Stream {
         }
     }
 
+    /// The owned Unix stream, when this is one.
+    #[cfg(all(unix, feature = "local"))]
+    pub(crate) fn into_unix(self) -> Option<std::os::unix::net::UnixStream> {
+        match self {
+            Stream::Unix(s) => Some(s),
+            Stream::Tcp(_) => None,
+        }
+    }
+
     /// The owned TCP stream, when this is one.
     pub(crate) fn into_tcp(self) -> Option<TcpStream> {
         match self {
