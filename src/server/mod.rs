@@ -1101,6 +1101,7 @@ fn invalid(field: &'static str, reason: ConfigReason) -> NetError {
 pub struct AdoptSpec {
     listener: String,
     lane: Option<crate::info::Lane>,
+    worker: Option<WorkerId>,
 }
 
 impl AdoptSpec {
@@ -1109,12 +1110,28 @@ impl AdoptSpec {
         AdoptSpec {
             listener: listener.to_owned(),
             lane: None,
+            worker: None,
         }
     }
 
     /// The lane the connection starts in, before the gate's admission.
     pub fn lane(mut self, lane: crate::info::Lane) -> AdoptSpec {
         self.lane = Some(lane);
+        self
+    }
+
+    /// The reactor worker that runs the connection, where the server would
+    /// otherwise pick the least loaded one. A session that opens a connection
+    /// and adopts it with its own `cx.worker()` keeps both ends on one thread:
+    /// no lock between them, and a post from one to the other wakes nothing.
+    /// Made from that worker's own thread, the adopt wakes nothing either.
+    ///
+    /// The worker must serve the listener. If its inbox is full, the adopt is
+    /// refused with `Busy`; it never goes to another worker. The blocking pool
+    /// has one queue for all its workers, so there a named worker is refused
+    /// with `InvalidConfig { field: "worker", reason: Inconsistent }`.
+    pub fn worker(mut self, worker: WorkerId) -> AdoptSpec {
+        self.worker = Some(worker);
         self
     }
 }
@@ -1280,7 +1297,10 @@ impl Server {
     /// `Refused { cause }` (caps, the gate, `Busy`; the connection was reset),
     /// `InvalidConfig { field: "listener" }` (no listener with that name),
     /// `InvalidConfig { field: "connection" }` (a TLS connection, or bytes read
-    /// ahead), `ShuttingDown`, `ForkedChild`, `Closed`.
+    /// ahead), `InvalidConfig { field: "worker" }` (a worker the server does not
+    /// have, one that does not serve the listener, or any worker on the blocking
+    /// pool; see [`AdoptSpec::worker`]), `ShuttingDown`, `ForkedChild`, `Closed`.
+    /// On any error the connection is closed.
     ///
     /// ```no_run
     /// use net_io::{AdoptSpec, AllowAll, ListenerSpec, ServerBuilder};
@@ -1295,19 +1315,7 @@ impl Server {
     /// # Ok::<(), net_io::NetError>(())
     /// ```
     pub fn adopt(&self, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError> {
-        let mut conn = conn;
-        let link = conn.take_link().ok_or(NetError::Closed)?;
-        let (Some(peer), Some(local)) =
-            (link.info.peer.socket_addr(), link.info.local.socket_addr())
-        else {
-            return Err(invalid("connection", ConfigReason::Inconsistent));
-        };
-        let stream = link
-            .into_stream(CloseReason::SessionClosed)
-            .and_then(crate::sys::Stream::into_tcp)
-            .ok_or(invalid("connection", ConfigReason::Inconsistent))?;
-        self.shared
-            .adopt(stream, peer, local, &spec.listener, spec.lane)
+        adopt(&self.shared, conn, spec)
     }
 
     /// Owned duplicates of every listening socket, for a hand-off to the next
@@ -1457,7 +1465,33 @@ pub struct ServerHandle {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// `Server::adopt` and `ServerHandle::adopt`.
+fn adopt(shared: &Shared, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError> {
+    let mut conn = conn;
+    let link = conn.take_link().ok_or(NetError::Closed)?;
+    let (Some(peer), Some(local)) = (link.info.peer.socket_addr(), link.info.local.socket_addr())
+    else {
+        return Err(invalid("connection", ConfigReason::Inconsistent));
+    };
+    let stream = link
+        .into_stream(CloseReason::SessionClosed)
+        .and_then(crate::sys::Stream::into_tcp)
+        .ok_or(invalid("connection", ConfigReason::Inconsistent))?;
+    shared.adopt(stream, peer, local, &spec.listener, spec.lane, spec.worker)
+}
+
 impl ServerHandle {
+    /// As [`Server::adopt`], from anywhere that holds a handle, such as a
+    /// session that opened the connection and adopts it onto its own worker
+    /// ([`AdoptSpec::worker`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::adopt`].
+    pub fn adopt(&self, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError> {
+        adopt(&self.shared, conn, spec)
+    }
+
     /// Aborts the connection `id`; `false` if it already closed or belongs to another server.
     pub fn kill(&self, id: ConnectionId, reason: KillReason) -> bool {
         self.shared.kill(id, reason)
