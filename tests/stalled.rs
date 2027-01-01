@@ -5,8 +5,8 @@
 //! one more turn. A flood does not hold the deadlines off: an idle or trickling
 //! connection still ends within its limit and a turn.
 //!
-//! `NET_IO_STALL_CONNECTIONS` sets the many-connections case (default 100, within
-//! a stock descriptor limit); the `idle` CI job runs 1,000 under a raised limit.
+//! `NET_IO_STALL_CONNECTIONS` sets the many-connections case (default 50, within
+//! macOS's stock 256 descriptors); the `idle` CI job runs 1,000 under a raised limit.
 
 #![cfg(feature = "reactor")]
 
@@ -311,7 +311,7 @@ fn test_many_connections_with_requests_waiting_after_a_stall_are_all_served() {
     let count: usize = std::env::var("NET_IO_STALL_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(50);
     let cap = u32::try_from(count + 16).unwrap();
     let server = server(
         limits()

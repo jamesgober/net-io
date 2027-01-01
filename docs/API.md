@@ -1028,6 +1028,8 @@ assert!(Limits::builder().max_connections(100).build().is_ok()); // max_per_sour
 | `refusal_bytes_max` | 512 B | same | refusals used as amplifiers | one canned status line and headers |
 | `tick` | 1 ms | 10 ms | timer resolution | blocking reads re-arm `SO_RCVTIMEO` only when the target moves by more than a tick |
 
+**A stalled worker** (`0.8.20`, D-260). Deadlines and rates judge the peer, not the server: when a worker or a blocking thread was held up past a connection's idle, read or write timeout, or its minimum rate (a session that blocked the worker, a busy host), what the peer sent meanwhile is taken first (its bytes, its FIN, room it made to send), and the connection is judged with it. On the reactor a turn with a timer due first takes what is ready, at most `3 x open connections + listeners + 16` completions, then fires the timers; a connection whose operation is still out gets one more turn (one tick) before it is judged again. A blocking reader takes bytes waiting once, or the end of stream, before it fails a slow peer; a peer that trickles still fails. The `exchange` and `handshake_timeout` deadlines stay absolute: a stall longer than those still ends the connection.
+
 Per-address **rates** and bans are not net-io's: they belong to the gate. net-io keeps only the per-source **concurrency** cap (decision D-025), because it needs no policy, costs one table update per accept, and keeps a server safe when it runs without a gate.
 
 ### `MinRate`, `Pressure`, `SizeClass`

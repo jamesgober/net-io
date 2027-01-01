@@ -202,8 +202,7 @@ fn late_end_reason(limits: Limits) -> Option<CloseReason> {
     while reason.lock().unwrap().is_none() && began.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let got = reason.lock().unwrap().clone();
-    got
+    *reason.lock().unwrap()
 }
 
 #[test]
