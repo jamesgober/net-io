@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use super::Sessions;
 use super::engine::{
     AcceptState, CAUSE_DRAIN, CAUSE_STOP, CMD_KILL_ALL, CMD_LISTENER_KILL, CMD_LISTENER_SWEEP,
-    CMD_PRESSURE, CMD_SHED, CMD_SWEEP, Engine, Job, ListenerConf, ListenerRuntime, RegisteredConn,
-    Shared, WorkerAccept, announce, count_drained, record_close,
+    CMD_PRESSURE, CMD_SHED, CMD_SWEEP, Engine, Job, ListenerConf, ListenerRuntime, QUEUED,
+    RegisteredConn, Shared, WorkerAccept, announce, count_drained, record_close,
 };
 use crate::addr::PrefixKey;
 use crate::buf::{Buffer, BufferPool};
@@ -54,6 +54,8 @@ use crate::session::{
 };
 use crate::sys::{self, AsSock, KillSink, KillSlot};
 use crate::wheel::{Ticks, TimerId, Wheel};
+
+use super::dial::Held;
 
 /// The driver this build's reactor runs on.
 #[cfg(unix)]
@@ -118,6 +120,8 @@ enum Wait {
     Linger(Instant),
     /// Closing: waiting for operations in flight to come back.
     Closing,
+    /// A dial's connect, until its deadline (D-256).
+    Connect(Instant),
 }
 
 /// The receive in flight.
@@ -145,6 +149,8 @@ enum Recv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sending {
     None,
+    /// A dial's connect (it holds the socket's sending side on every driver).
+    Connect,
     /// Output chunks: `total` bytes offered.
     Plain {
         total: usize,
@@ -171,7 +177,8 @@ struct ProxyWait {
 /// The state of one connection.
 struct Conn<S> {
     link: Link,
-    session: Option<S>,
+    /// The factory's session once opened; a dialed connection's from the dial on.
+    session: Option<Held<S>>,
     input: Option<Input>,
     output: Option<Box<Output>>,
     listener: Arc<ListenerConf>,
@@ -727,7 +734,8 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     }
 
     fn start(&mut self, job: Job<G::Ticket>) {
-        let (stream, mut info, ticket, listener, source) = job.into_parts();
+        let (stream, mut info, ticket, listener, source, dial) = job.into_parts();
+        let plan = dial.as_ref().map(|d| (d.addr, d.timeout, d.idle));
         let shared = self.shared;
         info.worker = WorkerId(self.idx as u16);
         announce(shared, &info, &listener);
@@ -772,19 +780,20 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         } else {
             self.cells.push(cell);
         }
-        shared.register_conn(
+        let pending = shared.register_conn(
             link.info.id,
             RegisteredConn {
                 slot,
                 generation: link.generation(),
                 worker: self.idx as u32,
                 index,
+                pending: None,
             },
         );
         self.open += 1;
         let conn = Conn {
             link,
-            session: None,
+            session: dial.map(Held::Dialed),
             input: None,
             output: None,
             listener,
@@ -829,8 +838,19 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         });
         if let Err(e) = registered {
             let class = OsErrorClass::from_io(&e);
+            if plan.is_some() {
+                self.note_dial_failed(index, class, e.raw_os_error().unwrap_or(0));
+                return self.finish(index, CloseReason::DialFailed(class), false);
+            }
             self.finish(index, CloseReason::Io(class), false);
             return;
+        }
+        if let Some((addr, timeout, idle)) = plan {
+            // Killed while it waited in the inbox: closed before any packet.
+            if let Some(reason) = pending {
+                return self.close(index, CloseReason::Killed(reason));
+            }
+            return self.begin_dial(index, addr, timeout, idle);
         }
         // Queued before its listener was removed: close it unread.
         if self
@@ -840,6 +860,93 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             return self.close(index, CloseReason::Drained);
         }
         self.handshake(index);
+    }
+
+    // ---- dials (D-256) -------------------------------------------------------------
+
+    /// Starts a dial's connect, bounded by its deadline on the timer wheel.
+    fn begin_dial(
+        &mut self,
+        index: u32,
+        addr: std::net::SocketAddr,
+        timeout: Duration,
+        idle: Option<Duration>,
+    ) {
+        let now = self.clock.now();
+        let Some(c) = self.conn(index) else { return };
+        if idle.is_some() {
+            c.link.set_idle_timeout(idle);
+        }
+        let deadline = now
+            .checked_add(crate::time::bounded(timeout))
+            .unwrap_or(now + Duration::from_secs(86_400));
+        c.wait = Wait::Connect(deadline);
+        c.sending = Sending::Connect;
+        let token = c.token;
+        if self
+            .driver
+            .submit(Operation::Connect { token, addr })
+            .is_err()
+        {
+            if let Some(c) = self.conn(index) {
+                c.sending = Sending::None;
+            }
+            return self.dial_failed(index, OsErrorClass::Other(0), 0);
+        }
+        self.arm_timer(index);
+    }
+
+    /// The connect finished, failed, or came back cancelled.
+    fn on_connect(&mut self, index: u32, done: Completion) {
+        let Some(c) = self.conn(index) else { return };
+        if c.sending == Sending::Connect {
+            c.sending = Sending::None;
+        }
+        if c.closing.is_some() || !matches!(c.wait, Wait::Connect(_)) {
+            return self.settle(index);
+        }
+        match done.result {
+            Ok(_) => self.dial_opened(index),
+            Err(class) => self.dial_failed(index, class, done.code),
+        }
+    }
+
+    /// Connected: the session opens, as an accepted one does after its handshake.
+    fn dial_opened(&mut self, index: u32) {
+        let scale = self.shared.deadline_scale();
+        let Some(c) = self.conn(index) else { return };
+        if let Some(Ok(local)) = c.link.stream.tcp().map(std::net::TcpStream::local_addr) {
+            c.link.info.local = crate::info::Endpoint::Ip(crate::addr::normalize_socket(local));
+        }
+        c.link.set_deadline_scale(scale);
+        c.link.connected();
+        c.wait = Wait::Read;
+        c.opened = true;
+        match self.call(index, |s, cx| s.on_open(cx)) {
+            Some(step) => self.run(index, step),
+            None => self.close(index, CloseReason::SessionPanicked),
+        }
+    }
+
+    /// The connect failed or its deadline passed: `DialFailed`, once, with the raw
+    /// error to the event sink. A kill that came first wins (`close`).
+    fn dial_failed(&mut self, index: u32, class: OsErrorClass, code: i32) {
+        let Some(c) = self.conn(index) else { return };
+        if c.closing.is_some() {
+            return;
+        }
+        if c.link.killed().is_none() {
+            self.note_dial_failed(index, class, code);
+        }
+        self.close(index, CloseReason::DialFailed(class));
+    }
+
+    fn note_dial_failed(&mut self, index: u32, class: OsErrorClass, code: i32) {
+        let shared = self.shared;
+        let Some(c) = self.conn(index) else { return };
+        let id = c.link.info.id;
+        shared.dial_failed.fetch_add(1, Ordering::Relaxed);
+        shared.event(Event::DialFailed { id, class, code });
     }
 
     /// PROXY first, then TLS, then the session.
@@ -932,7 +1039,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let factory = engine.work.factory();
         let Some(c) = self.conn(index) else { return };
         match guarded(|| factory.open(&c.link.info)) {
-            Some(Ok(s)) => c.session = Some(s),
+            Some(Ok(s)) => c.session = Some(Held::Own(s)),
             Some(Err(cause)) => return self.close(index, CloseReason::Refused(cause)),
             None => return self.close(index, CloseReason::SessionPanicked),
         }
@@ -1255,7 +1362,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     fn call<R>(
         &mut self,
         index: u32,
-        f: impl FnOnce(&mut F::Session, &mut SessionContext<'_>) -> R,
+        f: impl FnOnce(&mut Held<F::Session>, &mut SessionContext<'_>) -> R,
     ) -> Option<R> {
         self.ensure_output(index);
         let draining = self.shared.is_draining();
@@ -1274,6 +1381,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             pressure,
             worker,
             grow_to: None,
+            dialer: Some(self.shared),
         };
         guarded(|| f(session, &mut cx))
     }
@@ -1298,6 +1406,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             pressure,
             worker,
             grow_to: None,
+            dialer: Some(self.shared),
         };
         let step = guarded(|| session.on_data(&mut cx, input));
         let grow = cx.grow_to;
@@ -2007,6 +2116,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         match done.kind {
             OperationKind::Receive => self.on_receive(index, done),
             OperationKind::Send | OperationKind::SendFile => self.on_send(index, done),
+            OperationKind::Connect => self.on_connect(index, done),
             _ => {}
         }
     }
@@ -2342,7 +2452,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     return;
                 }
             }
-            Sending::None => return,
+            Sending::None | Sending::Connect => return,
         }
         // Before anything below can park the output with the connection idle.
         let pool = &mut self.pool;
@@ -2406,7 +2516,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                 Some(at) => at,
                 None => return,
             },
-            Wait::Park(until) | Wait::Linger(until) => until,
+            Wait::Park(until) | Wait::Linger(until) | Wait::Connect(until) => until,
             Wait::Closing => return,
         };
         let tick = ticks.deadline(at);
@@ -2473,6 +2583,14 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             Wait::Linger(until) => {
                 if now >= until {
                     self.finish_closing(index);
+                } else {
+                    self.arm_timer(index);
+                }
+            }
+            Wait::Connect(until) => {
+                if now >= until {
+                    // net-io's own timer ended it: no OS error to report.
+                    self.dial_failed(index, OsErrorClass::TimedOut, 0);
                 } else {
                     self.arm_timer(index);
                 }
@@ -2554,7 +2672,13 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             ws.completer.wake_pending.swap(false, Ordering::AcqRel);
         }
         while let Some(p) = ws.completer.ring.pop() {
-            match shared.conn_index(p.connection, self.idx as u32) {
+            let mut found = shared.conn_index(p.connection, self.idx as u32);
+            if found == Some(QUEUED) {
+                // A dial handed over after this turn's inbox was taken: start it.
+                self.take_inbox();
+                found = shared.conn_index(p.connection, self.idx as u32);
+            }
+            match found.filter(|&i| i != QUEUED) {
                 Some(index) => self.posted(index, p.token, p.value),
                 None => {
                     ws.stats.count_stale();
@@ -2718,6 +2842,12 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
         // A kill wins over whatever was about to happen.
         let reason = c.link.killed().map_or(reason, CloseReason::Killed);
+        if matches!(c.wait, Wait::Connect(_)) {
+            // Nothing was sent: no FIN, no linger. The connect is cancelled and its
+            // completion finishes the close.
+            c.closing = Some(reason);
+            return self.finish_closing(index);
+        }
         #[cfg(unix)]
         if c.recv == Recv::Hangup {
             // A linger reads what the peer still sends: the park's watch makes way.
@@ -2812,6 +2942,11 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         };
         if let Some(id) = c.timer.take() {
             self.wheel.cancel(id);
+        }
+        if c.posted.take().is_some() {
+            // Held while the connection was busy or closing, never delivered: a
+            // post to a connection that closed, as `Completer::post` counts it.
+            ws.stats.count_stale();
         }
         if registered {
             let _ = self.driver.deregister(c.token);
@@ -2925,8 +3060,11 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let shared = self.shared;
         let ws = &shared.workers[self.idx];
         for job in self.engine.retire(self.idx) {
-            let (stream, mut info, ticket, listener, source) = job.into_parts();
+            let (stream, mut info, ticket, listener, source, dial) = job.into_parts();
             info.worker = WorkerId(self.idx as u16);
+            if dial.is_some() {
+                shared.unregister_conn(info.id);
+            }
             announce(shared, &info, &listener);
             let _ = sys::set_linger(stream.sock(), Some(Duration::ZERO));
             drop(stream);
@@ -2936,6 +3074,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             count_drained(shared, reason);
             shared.release(&listener, source);
             record_close(shared, ws, &info, reason, 0, 0, Duration::ZERO);
+            if let Some(mut d) = dial {
+                let _ = guarded(|| d.session.on_close(&info, reason));
+            }
         }
         shared.worker_lost();
     }
@@ -2960,10 +3101,14 @@ mod tests {
             size_of::<Link>(),
             size_of::<ConnectionInfo>()
         );
+        let with_session = size_of::<Conn<[u64; 4]>>();
+        eprintln!("Conn with a 32-byte session {with_session}");
         // 512 is the goal (register R-18); this keeps it from growing meanwhile.
         // 904: D-182's soft close added one pointer (896 before). 912: the kill
         // slot's lease keeps the generation beside the slot, so a link dropped
-        // without its close ends only its own connection's slot.
-        assert!(size <= 912, "{size} bytes per idle connection");
+        // without its close ends only its own connection's slot. 952 (D-256):
+        // the session holder is 16 bytes even for this `()` stand-in (a dialed
+        // session's box), and `CloseReason` is 12 bytes, held twice.
+        assert!(size <= 952, "{size} bytes per idle connection");
     }
 }

@@ -73,6 +73,9 @@ fn completion(f: Finished) -> Completion {
     };
     let result = f.result.as_ref().map(|n| *n).map_err(class);
     let mut c = Completion::new(Token(f.token), kind, result);
+    if let Err(e) = &f.result {
+        c.code = e.raw_os_error().unwrap_or(0);
+    }
     c.buffer = f.buffer;
     c.chunks = f.chunks;
     if let (Some(b), Ok(n)) = (c.buffer.as_mut(), result) {
@@ -261,11 +264,8 @@ impl Driver for IocpDriver {
                 match self.port.connect(on, token.0, addr) {
                     Ok(started) => started,
                     Err(e) => {
-                        self.local.push_back(Completion::new(
-                            token,
-                            OperationKind::Connect,
-                            Err(class(&e)),
-                        ));
+                        self.local
+                            .push_back(Completion::connect_failed(token, class(&e), &e));
                         return Ok(());
                     }
                 }

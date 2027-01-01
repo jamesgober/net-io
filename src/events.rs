@@ -209,6 +209,17 @@ pub enum Event {
         /// The driver in use.
         using: DriverKind,
     },
+    /// A dialed connection did not connect; it closes with
+    /// `CloseReason::DialFailed(class)`.
+    DialFailed {
+        /// The connection.
+        id: ConnectionId,
+        /// The error's class, as in the close reason.
+        class: OsErrorClass,
+        /// The raw OS error: errno on Unix, the Winsock code on Windows; 0 when
+        /// net-io's own timer ended the connect (`DialSpec::timeout`).
+        code: i32,
+    },
     /// Refusals or limit hits above 1,000 per second per worker, folded into one event.
     Coalesced {
         /// What was folded.

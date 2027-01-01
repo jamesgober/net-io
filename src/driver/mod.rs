@@ -249,6 +249,9 @@ pub struct Completion {
     pub buffer: Option<Buffer>,
     /// The send chunks, returned as they were.
     pub chunks: Option<SendChunks>,
+    /// The raw OS error behind a failed result (errno, or the Winsock code); 0
+    /// when none or not known. Set for connects, for `Event::DialFailed`.
+    pub(crate) code: i32,
 }
 
 impl Completion {
@@ -263,7 +266,19 @@ impl Completion {
             result,
             buffer: None,
             chunks: None,
+            code: 0,
         }
+    }
+
+    /// A failed connect, with its raw OS error kept.
+    pub(crate) fn connect_failed(
+        token: Token,
+        class: OsErrorClass,
+        e: &std::io::Error,
+    ) -> Completion {
+        let mut c = Completion::new(token, OperationKind::Connect, Err(class));
+        c.code = e.raw_os_error().unwrap_or(0);
+        c
     }
 }
 

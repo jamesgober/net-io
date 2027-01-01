@@ -236,13 +236,15 @@ impl ReadyDriver {
                     }
                 }
             }
-            Out::Connect if reg.writable => {
-                let result = match reg.socket.take_error() {
-                    Ok(None) => Ok(0),
-                    Ok(Some(e)) | Err(e) => Err(OsErrorClass::from_io(&e)),
-                };
-                local.push_back(Completion::new(token, OperationKind::Connect, result));
-            }
+            Out::Connect if reg.writable => match reg.socket.take_error() {
+                Ok(None) => {
+                    local.push_back(Completion::new(token, OperationKind::Connect, Ok(0)));
+                }
+                Ok(Some(e)) | Err(e) => {
+                    let class = OsErrorClass::from_io(&e);
+                    local.push_back(Completion::connect_failed(token, class, &e));
+                }
+            },
             other => reg.out = other,
         }
     }
@@ -391,11 +393,8 @@ impl Driver for ReadyDriver {
                         arm.arm(reg.socket, reg.token);
                     }
                     Err(e) => {
-                        local.push_back(Completion::new(
-                            token,
-                            OperationKind::Connect,
-                            Err(OsErrorClass::from_io(&e)),
-                        ));
+                        let class = OsErrorClass::from_io(&e);
+                        local.push_back(Completion::connect_failed(token, class, &e));
                     }
                 }
             }

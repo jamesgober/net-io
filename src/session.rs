@@ -903,6 +903,8 @@ pub struct SessionContext<'a> {
     pub(crate) pressure: f32,
     pub(crate) worker: WorkerId,
     pub(crate) grow_to: Option<SizeClass>,
+    /// Starts dials for `dial`: the reactor's engine; `None` on the blocking driver.
+    pub(crate) dialer: Option<&'a dyn crate::server::Dialer>,
 }
 
 impl SessionContext<'_> {
@@ -997,6 +999,82 @@ impl SessionContext<'_> {
     #[must_use]
     pub fn worker(&self) -> WorkerId {
         self.worker
+    }
+
+    /// Opens an outgoing connection that `session` runs: on this worker unless
+    /// `spec` names another ([`DialSpec::worker`](crate::DialSpec::worker)).
+    /// Returns its id at once; the connect runs on that worker, bounded by
+    /// [`DialSpec::timeout`](crate::DialSpec::timeout).
+    ///
+    /// The dialed connection is a connection of the server like any other: its
+    /// limits, gate (`admit` with `AdmitStage::Dialed` before the socket, and
+    /// `check` on every write), timers, drain, kill, events and counters. It has
+    /// a cap of its own, [`Limits::max_dialed`](crate::LimitsBuilder::max_dialed),
+    /// which is 0 until set. Per-source caps do not apply.
+    ///
+    /// No hook of `session` runs until the connect finishes. On success its
+    /// `on_open` runs, where it writes its request. On failure, or when the
+    /// timeout passes, only its `on_close` runs, with
+    /// `CloseReason::DialFailed(class)`, and the raw OS error goes to the event
+    /// sink as `Event::DialFailed`. A kill on the returned id closes a connecting
+    /// dial with `Killed`.
+    ///
+    /// # The pattern
+    ///
+    /// A client session that needs an answer from an upstream shares one state
+    /// with the dialed session and parks; the dialed session posts to the client
+    /// through the client's [`Completer`]. On one worker that post wakes nothing.
+    ///
+    /// ```text
+    /// client session                         dialed session (Upstream)
+    /// request parsed
+    ///   pair = shared state (cx.completer(), cx.info().id)
+    ///   cx.dial(DialSpec::tcp(addr), Upstream { pair })?
+    ///   Step::Park { until: deadline }       on_open: write the request
+    ///                                        on_data: answer complete
+    ///                                          -> store it in pair, post(client id)
+    /// on_wake: answer in pair -> write it    on_close(reason):
+    /// on_close (client left, or deadline):     no answer yet -> store the failure,
+    ///   pair.gone = true                         post(client id)
+    ///                                        a post to a client that is gone
+    ///                                        reaches no one: refused (WrongWorker),
+    ///                                        or counted stale if it closed after
+    /// dialed session, finding pair.gone:
+    ///   on_open or on_data -> Step::Close
+    /// ```
+    ///
+    /// The client may also stop the dial at once with
+    /// [`ServerHandle::kill`](crate::ServerHandle::kill) on the returned id.
+    /// `tests/dial_pattern.rs` in the repository runs this pattern whole: the
+    /// answer, a refused upstream, a client that leaves while the dial connects,
+    /// and one that leaves in the middle of the answer.
+    ///
+    /// # Errors
+    ///
+    /// Refused synchronously, with `session` dropped and no hook run:
+    /// `Refused { cause: DialCap(max) }` at `max_dialed`;
+    /// `Refused { cause: Gate(code) }` when the gate refuses the target;
+    /// `Refused { cause: Busy }` when the worker's inbox is full;
+    /// `InvalidConfig` for a zero timeout or idle timeout, a worker the server
+    /// lacks, or the blocking driver (`field: "driver"`); `ShuttingDown` once the
+    /// server stops (a drain still allows dials: a request in flight may need
+    /// its upstream); `Os` when no socket can be made; `ForkedChild`.
+    pub fn dial(
+        &mut self,
+        spec: crate::DialSpec,
+        session: impl Session,
+    ) -> Result<crate::id::ConnectionId, NetError> {
+        let Some(dialer) = self.dialer else {
+            return Err(NetError::InvalidConfig {
+                field: "driver",
+                reason: crate::error::ConfigReason::Inconsistent,
+            });
+        };
+        let spec = match spec.worker {
+            Some(_) => spec,
+            None => spec.worker(self.worker),
+        };
+        dialer.dial(&spec, crate::server::dial_box(&spec, session))
     }
 
     /// This worker's buffer pool.
