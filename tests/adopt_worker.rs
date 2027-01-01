@@ -111,9 +111,8 @@ impl Session for Conn {
     }
 
     fn on_wake(&mut self, cx: &mut SessionContext<'_>, _token: u32, value: u64) -> Step {
-        let _ = cx
-            .output()
-            .push(format!("{} {value}\n", cx.worker().get()).as_bytes());
+        let worker = cx.worker().get();
+        let _ = cx.output().push(format!("{worker} {value}\n").as_bytes());
         Step::Write
     }
 }
