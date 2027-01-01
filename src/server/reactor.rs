@@ -343,6 +343,8 @@ pub(crate) fn run<F: SessionFactory, G: Gate>(engine: &Arc<Engine<Sessions<F>, G
         handshake_bytes: 0,
         handshake_cap: engine.limits.buffer_budget / 4 / workers,
     };
+    // Posts and adopts this thread aims at its own worker wake nothing (D-254).
+    let _mark = crate::completer::enter_worker(&ws.completer);
     let reason = match guarded(|| r.main()) {
         Some(Ended::Stopped) => return,
         // The wait itself failed: no completion will be read again, so a close that
@@ -370,6 +372,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     fn main(&mut self) -> Ended {
         loop {
             begin_turn();
+            // Cleared before the inbox and the queue are read: anything this thread
+            // hands its worker from here on is seen by `wait_timeout`.
+            crate::completer::clear_local_work();
             self.take_inbox();
             self.poll_listeners();
             self.run_commands();
@@ -440,7 +445,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             (Some(t), Some(p)) => Some(t.min(p)),
             (t, p) => t.or(p),
         };
-        if !self.yielded.is_empty() {
+        if !self.yielded.is_empty() || crate::completer::local_work() {
             return Some(Duration::ZERO);
         }
         // Buffers free on any worker, and nothing wakes this one for them.

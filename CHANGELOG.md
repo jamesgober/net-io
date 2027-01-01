@@ -11,6 +11,17 @@
 
 ## [Unreleased]
 
+## [0.8.17] - 2027-01-01
+
+### Added
+
+- `AdoptSpec::worker(WorkerId)`: an adopted connection runs on the named reactor worker instead of the least-loaded one. A session that opens a connection and adopts it with its own `cx.worker()` keeps both ends on one thread. A worker the server lacks, one that does not serve the listener, or any worker on the blocking pool is refused with `InvalidConfig { field: "worker" }`; a full inbox refuses with `Busy` and never sends the connection to another worker (D-254).
+- `ServerHandle::adopt`: `Server::adopt` for whoever holds a handle, a session among them.
+
+### Changed
+
+- On the reactor, `Completer::post` and `adopt` made on the target worker's own thread wake nothing: the worker takes the post or the connection before it next waits. Other threads still wake the worker once per burst.
+
 ## [0.8.16] - 2027-01-01
 
 A Unix socket as an upstream: a connect with the caller's timeout and limits,
@@ -1039,7 +1050,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.16...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.17...HEAD
+[0.8.17]: https://github.com/jamesgober/net-io/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/jamesgober/net-io/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/jamesgober/net-io/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/jamesgober/net-io/compare/v0.8.13...v0.8.14

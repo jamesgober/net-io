@@ -429,6 +429,7 @@ type AdoptFn = Box<
             SocketAddr,
             &Arc<ListenerConf>,
             Option<Lane>,
+            Option<WorkerId>,
         ) -> Result<ConnectionId, NetError>
         + Send
         + Sync,
@@ -646,6 +647,7 @@ impl Shared {
         local: SocketAddr,
         listener: &str,
         lane: Option<Lane>,
+        worker: Option<WorkerId>,
     ) -> Result<ConnectionId, NetError> {
         let conf = self
             .lock_listeners()
@@ -657,7 +659,7 @@ impl Shared {
                 reason: crate::error::ConfigReason::Missing,
             })?;
         match self.adopt.get() {
-            Some(f) => f(stream, peer, local, &conf, lane),
+            Some(f) => f(stream, peer, local, &conf, lane, worker),
             None => Err(NetError::ShuttingDown),
         }
     }
@@ -1687,6 +1689,9 @@ pub struct Job<T> {
     ticket: T,
     listener: Arc<ListenerConf>,
     source: Option<PrefixKey>,
+    /// The worker an adopt asked for (D-254); `None` lets the server choose.
+    #[cfg_attr(not(feature = "reactor"), allow(dead_code))]
+    worker: Option<WorkerId>,
 }
 
 /// A job's parts, for the worker that takes it.
@@ -1857,10 +1862,14 @@ impl<W, G: Gate> Engine<W, G> {
     fn hand_to_worker(&self, job: Job<G::Ticket>) -> Result<(), Job<G::Ticket>> {
         let shared = &self.shared;
         let (base, len) = job.listener.workers.unwrap_or((0, shared.shared_workers));
-        // An accept thread whose worker died hands to the others.
-        let feed = FEEDS
-            .with(std::cell::Cell::get)
-            .filter(|&(i, _)| !shared.workers[i].dead.load(Ordering::Relaxed));
+        // An accept thread whose worker died hands to the others. An adopt that
+        // named its worker goes there or nowhere (checked by `adopt`).
+        let feed = match job.worker {
+            Some(w) => Some((usize::from(w.0), false)),
+            None => FEEDS
+                .with(std::cell::Cell::get)
+                .filter(|&(i, _)| !shared.workers[i].dead.load(Ordering::Relaxed)),
+        };
         let idx = feed.map_or_else(
             || base + least_loaded(&shared.workers[base..base + len], &shared.next_worker),
             |(i, _)| i,
@@ -1879,11 +1888,43 @@ impl<W, G: Gate> Engine<W, G> {
             shared.workers[idx].load.fetch_add(1, Ordering::Relaxed);
             inbox.push_back(job);
         }
-        if !feed.is_some_and(|(_, own)| own) {
+        if feed.is_some_and(|(_, own)| own) {
+            // The worker's own accepts: it takes its inbox after the batch.
+        } else if crate::completer::on_worker(&shared.workers[idx].completer) {
+            // A session adopting onto its own worker: taken before the next wait.
+            crate::completer::note_local_work();
+        } else {
             shared.wake_worker(idx);
         }
         Ok(())
     }
+}
+
+/// Where an adopt may name its worker (D-254): a reactor worker that serves
+/// the listener. The blocking pool has one queue, so a worker cannot be named.
+fn check_adopt_worker(
+    shared: &Shared,
+    conf: &ListenerConf,
+    worker: WorkerId,
+) -> Result<(), NetError> {
+    let invalid = |reason| NetError::InvalidConfig {
+        field: "worker",
+        reason,
+    };
+    let idx = usize::from(worker.0);
+    if idx >= shared.workers.len() {
+        let max = shared.workers.len().saturating_sub(1) as u64;
+        return Err(invalid(crate::error::ConfigReason::TooLarge { max }));
+    }
+    #[cfg(feature = "reactor")]
+    if shared.reactor {
+        let (base, len) = conf.workers.unwrap_or((0, shared.shared_workers));
+        if (base..base + len).contains(&idx) {
+            return Ok(());
+        }
+    }
+    let _ = conf;
+    Err(invalid(crate::error::ConfigReason::Inconsistent))
 }
 
 /// The worker with the fewest open connections, looking from a start that moves on
@@ -2124,8 +2165,8 @@ where
     }));
     let weak = Arc::downgrade(&engine);
     let _ = shared.adopt.set(Box::new(
-        move |stream, peer, local, conf, lane| match weak.upgrade() {
-            Some(e) => e.adopt(stream, peer, local, conf, lane),
+        move |stream, peer, local, conf, lane, worker| match weak.upgrade() {
+            Some(e) => e.adopt(stream, peer, local, conf, lane, worker),
             None => Err(NetError::ShuttingDown),
         },
     ));
@@ -2646,6 +2687,7 @@ impl<W, G: Gate> Engine<W, G> {
             view,
             co,
             AdmitStage::Accept,
+            None,
             |stream, cid, at| {
                 let local = stream.tcp()?.local_addr().ok()?;
                 Some(ConnectionInfo::new_tcp(
@@ -2691,6 +2733,7 @@ impl<W, G: Gate> Engine<W, G> {
             view,
             co,
             stage,
+            None,
             |_, cid, at| {
                 Some(ConnectionInfo::new_unix(
                     cid,
@@ -2727,6 +2770,7 @@ impl<W, G: Gate> Engine<W, G> {
             view,
             co,
             stage,
+            None,
             |stream, cid, at| stream.tcp().map(|s| listener.info_of(s, cid, at)),
         );
     }
@@ -2754,6 +2798,7 @@ impl<W, G: Gate> Engine<W, G> {
             view,
             co,
             stage,
+            None,
             |stream, cid, at| match stream {
                 sys::Stream::Pipe(p) => Some(listener.info_of(p, cid, at)),
                 _ => None,
@@ -2772,6 +2817,7 @@ impl<W, G: Gate> Engine<W, G> {
         view: &ControlView,
         co: &mut Coalescer,
         stage: AdmitStage,
+        worker: Option<WorkerId>,
         make_info: impl FnOnce(&sys::Stream, ConnectionId, Instant) -> Option<ConnectionInfo>,
     ) -> Result<ConnectionId, Option<RefusalCause>> {
         let shared = &self.shared;
@@ -2882,6 +2928,7 @@ impl<W, G: Gate> Engine<W, G> {
             ticket,
             listener: conf.clone(),
             source,
+            worker,
         };
         let (event_id, event_lane) = (job.info.id, job.info.lane);
         if let Err(job) = self.hand_over(job) {
@@ -2934,10 +2981,14 @@ impl<W, G: Gate> Engine<W, G> {
         local: SocketAddr,
         conf: &Arc<ListenerConf>,
         lane: Option<Lane>,
+        worker: Option<WorkerId>,
     ) -> Result<ConnectionId, NetError> {
         let shared = &self.shared;
         if shared.forked() {
             return Err(NetError::ForkedChild);
+        }
+        if let Some(w) = worker {
+            check_adopt_worker(shared, conf, w)?;
         }
         if shared.draining.load(Ordering::Acquire) || shared.stopping.load(Ordering::Acquire) {
             return Err(NetError::ShuttingDown);
@@ -2957,6 +3008,7 @@ impl<W, G: Gate> Engine<W, G> {
             &view,
             &mut co,
             AdmitStage::Adopt,
+            worker,
             |_, cid, at| {
                 let mut info = ConnectionInfo::new_tcp(
                     cid,
@@ -3238,6 +3290,7 @@ impl<G: Gate> Worker<G> {
             ticket,
             listener,
             source,
+            ..
         } = job;
         let shared = self.shared.clone();
         let limits = listener.limits.clone();

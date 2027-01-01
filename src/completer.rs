@@ -10,6 +10,58 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::id::{ConnectionId, WorkerId};
 
+thread_local! {
+    /// On a reactor worker's thread, that worker's queue (compared by address
+    /// only, never read through): a post or an adopt aimed at the worker whose
+    /// thread makes it needs no wake (D-254).
+    static ON_WORKER: std::cell::Cell<*const CompleterShared> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+    /// Work this thread handed to its own worker since the worker's last look:
+    /// the worker must not sleep before it takes it.
+    static LOCAL_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as the reactor worker that owns `queue`, until the guard drops.
+#[cfg(feature = "reactor")]
+pub(crate) fn enter_worker(queue: &Arc<CompleterShared>) -> WorkerThread {
+    ON_WORKER.with(|w| w.set(Arc::as_ptr(queue)));
+    WorkerThread(())
+}
+
+/// Clears the mark `enter_worker` set.
+#[cfg(feature = "reactor")]
+pub(crate) struct WorkerThread(());
+
+#[cfg(feature = "reactor")]
+impl Drop for WorkerThread {
+    fn drop(&mut self) {
+        ON_WORKER.with(|w| w.set(std::ptr::null()));
+        LOCAL_WORK.with(|w| w.set(false));
+    }
+}
+
+/// Whether this thread is the reactor worker that owns `queue`.
+pub(crate) fn on_worker(queue: &Arc<CompleterShared>) -> bool {
+    ON_WORKER.with(|w| std::ptr::eq(w.get(), Arc::as_ptr(queue)))
+}
+
+/// Notes that this thread gave its own worker something to take.
+pub(crate) fn note_local_work() {
+    LOCAL_WORK.with(|w| w.set(true));
+}
+
+/// Whether this thread gave its own worker something since `clear_local_work`.
+#[cfg(feature = "reactor")]
+pub(crate) fn local_work() -> bool {
+    LOCAL_WORK.with(std::cell::Cell::get)
+}
+
+/// Called by the worker when it is about to look at its inbox and queue.
+#[cfg(feature = "reactor")]
+pub(crate) fn clear_local_work() {
+    LOCAL_WORK.with(|w| w.set(false));
+}
+
 /// Why a post was refused.
 ///
 /// ```
@@ -233,6 +285,14 @@ impl Completer {
     /// A post to a connection that has closed is dropped and counted in
     /// `ServerStats::stale_completions`.
     ///
+    /// # Cost
+    ///
+    /// From another thread, the first post of a burst wakes the worker (one write
+    /// to its eventfd, kqueue, or completion port). On the reactor, a post made on
+    /// the worker's own thread, such as a session posting to another connection
+    /// of its worker, wakes nothing: the worker takes its queue before it next
+    /// waits.
+    ///
     /// # Errors
     ///
     /// [`PostError::Full`], [`PostError::WrongWorker`], [`PostError::ServerStopped`].
@@ -250,6 +310,12 @@ impl Completer {
             value,
         }) {
             return Err(PostError::Full);
+        }
+        // From the worker's own thread: it takes the queue before it next waits, so
+        // nothing needs waking (D-254).
+        if on_worker(s) {
+            note_local_work();
+            return Ok(());
         }
         // One wake per burst: only the post that finds no wake pending wakes the worker.
         if !s.wake_pending.swap(true, Ordering::AcqRel) {
