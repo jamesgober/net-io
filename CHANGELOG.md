@@ -11,6 +11,12 @@
 
 ## [Unreleased]
 
+## [0.8.19] - 2027-01-01
+
+### Fixed
+
+- Windows: completion ports are made with no reachable limit on running threads, where the limit was 1. Windows counts a thread as running on the port it last took a packet from until it blocks, and at the limit keeps packets from other waiting threads, so a reactor driver moved to another thread while the last one went on computing could wait for as long as that thread ran (D-257).
+
 ## [0.8.18] - 2027-01-01
 
 Dialed connections: a server opens outgoing TCP connections on its own event
@@ -1067,7 +1073,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.18...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.19...HEAD
+[0.8.19]: https://github.com/jamesgober/net-io/compare/v0.8.18...v0.8.19
 [0.8.18]: https://github.com/jamesgober/net-io/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/jamesgober/net-io/compare/v0.8.16...v0.8.17
 [0.8.16]: https://github.com/jamesgober/net-io/compare/v0.8.15...v0.8.16
