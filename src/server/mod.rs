@@ -1126,6 +1126,11 @@ impl AdoptSpec {
     /// no lock between them, and a post from one to the other wakes nothing.
     /// Made from that worker's own thread, the adopt wakes nothing either.
     ///
+    /// Connections a program keeps per worker, such as a pool of upstream
+    /// connections, are spread over the workers: a quiet service with many
+    /// workers finds an idle one on its worker less often, and opens more.
+    /// Few workers suit quiet services.
+    ///
     /// The worker must serve the listener. If its inbox is full, the adopt is
     /// refused with `Busy`; it never goes to another worker. The blocking pool
     /// has one queue for all its workers, so there a named worker is refused

@@ -1804,6 +1804,7 @@ A `Server` must not be used in a process created by `fork` after it was built: t
 pub struct ServerHandle { /* shared door, control, worker queues */ }
 impl ServerHandle {
     pub fn kill(&self, id: ConnectionId, reason: KillReason) -> bool;
+    pub fn adopt(&self, conn: TcpConnection, spec: AdoptSpec) -> Result<ConnectionId, NetError>; // 0.8.17
     pub fn close_after_flush(&self, id: ConnectionId, reason: KillReason, within: Duration) -> bool; // 0.8.0
     pub fn close_door(&self);
     pub fn request_stop(&self);
@@ -1837,7 +1838,11 @@ println!("drained: {} graceful, {} killed in {:?}", report.graceful, report.kill
 ```rust
 #[must_use]
 pub struct AdoptSpec { /* listener name for limits, lane hint */ }
-impl AdoptSpec { pub fn new(listener: &str) -> Self; pub fn lane(self, lane: Lane) -> Self; }
+impl AdoptSpec {
+    pub fn new(listener: &str) -> Self;
+    pub fn lane(self, lane: Lane) -> Self;
+    pub fn worker(self, worker: WorkerId) -> Self;                          // 0.8.17
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrainReport { pub graceful: u32, pub killed: u32, pub took: Duration }
@@ -2103,6 +2108,7 @@ A per-worker queue that other threads use to hand a result back to a connection 
 - Bounded multi-producer, single-consumer ring (power-of-two capacity, `Limits::completion_queue`), with a sequence number per slot, no allocation, model-checked with loom.
 - `post` never blocks: `Full` when the ring is full (the poster decides, for example answer 503), `WrongWorker` when the id belongs to another worker's id block, `ServerStopped` after shutdown.
 - One wake per burst: the poster wakes the worker only when the ring goes from empty to non-empty.
+- No wake from the worker's own thread (reactor, `0.8.17`): a session posting to another connection of its worker queues the post, and the worker takes it before it next waits (D-254).
 - A completion for a connection that closed meanwhile is dropped and counted (`Event::StaleCompletion`); it can never reach another connection that reused the slot (generation check).
 - The value is a `u64` (for example an index into the caller's own table), so there is nothing to allocate or drop.
 
@@ -2573,6 +2579,7 @@ impl LocalOptions {
 | `UnixConnection::connect` | blocking connect; a full backlog waits up to 10 s (`SO_SNDTIMEO`); no socket at the path and a socket nobody listens on are both `NotFound` (decision D-092) | `NotFound`, `PermissionDenied`, `TimedOut { kind: Connect }`, `PathTooLong` | P1 | 1 | `0.4.0` |
 | `UnixConnection::connect_with`, `UnixConnectOptions` | as `connect`, with the caller's timeout for a full backlog (`SO_SNDTIMEO`; Linux waits, macOS and FreeBSD refuse at once as `NotFound`; Windows takes no send timeout on a connect and does not use it) and the caller's limits (D-253) | as `connect`; `InvalidConfig { field: "timeout" }` for zero | P1 | 1 | `0.8.16` |
 | `UnixConnection::probe` | as `TcpConnection::probe`: one non-blocking 1-byte peek after a zero-timeout wait; `Open`, `Readable`, `PeerClosed` (D-253) | as `TcpConnection::probe` | P1 | 1 | `0.8.16` |
+| `AdoptSpec::worker`, `ServerHandle::adopt` | the adopted connection runs on the named reactor worker instead of the least-loaded one; from that worker's own thread the adopt wakes nothing; `ServerHandle::adopt` is `Server::adopt` for whoever holds a handle, a session among them. Connections a program keeps per worker (an upstream pool) are spread over the workers, so a quiet service with many workers finds an idle one less often: few workers suit quiet services (D-254) | as `Server::adopt`; `InvalidConfig { field: "worker" }` for a worker the server lacks (`TooLarge`), one that does not serve the listener, or any worker on the blocking pool (`Inconsistent`); `Refused { cause: Busy }` when its inbox is full (never sent to another worker) | P1 | 2 | `0.8.17` |
 | `UnixConnection::into_std_if` | Unix: gives the socket up as a blocking `UnixStream` with no timeouts once `allow` accepts the peer's credentials (read at connect); nothing written, shut down, or read; the kill slot is retired first, so an earlier `KillHandle` does nothing; on refusal the connection comes back in `IntoStdFailed` (D-253) | `PermissionDenied { what: "peer credentials" }`, `Unsupported`, `InvalidConfig { field: "connection" }` (bytes read ahead), `Killed`, `Closed`, `Os` | P1 | 1 | `0.8.16` |
 | `peer_credentials` | see [`PeerCredentials`](#peercredentials) | `Unsupported` | P1 | 2 | `0.4.0` (Windows `0.5.0`) |
 | `send_descriptors`, `recv_descriptors` | `SCM_RIGHTS`, at most 64 descriptors per message, attached to the first byte of a non-empty body that is sent in full (one gate check for the body); received through the connection's normal read path (deadlines, kill, drain), close-on-exec (`MSG_CMSG_CLOEXEC` on Linux; on macOS `FD_CLOEXEC` right after the receive, so a `fork` plus `exec` on another thread in between can inherit one); a truncated control message (`MSG_CTRUNC`) closes every descriptor received and fails the connection, since its bytes can no longer be framed (decision D-094); on a TLS connection both are `Unsupported` | `Handoff(Truncated)`, `InvalidConfig` (empty body, more than 64), `Unsupported`, `Os` | P0 | 3 | `0.4.0` |
