@@ -1,0 +1,70 @@
+name: G-11 bench
+
+# The cheap test for outgoing connections on the event loop (PLAN G-11): a
+# forwarder prototype on the reactor against nginx, with the floors beside it.
+# Runs on a push to a perf/g11 branch only. Numbers from a shared runner are
+# relative: every target meets the same load, origin, and machine in one job.
+
+on:
+  push:
+    branches: ["perf/g11**"]
+    paths:
+      - "bench/g11/**"
+      - "src/**"
+      - ".github/workflows/g11-bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: G-11 cheap test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench/g11 -> target
+      - name: nginx, wrk, strace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx wrk strace
+          sudo systemctl stop nginx || true
+      - name: perf (for system call totals; the run goes on without it)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo perf stat -e raw_syscalls:sys_enter -- true
+      - name: Build
+        run: cargo build --release --manifest-path bench/g11/Cargo.toml
+      - name: The head rewrite without a network (proxy-net's core bench)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/jamesgober/proxy-net /tmp/proxy-net
+          cd /tmp/proxy-net && cargo bench --bench core | tee /tmp/core.txt
+      - name: Run
+        shell: bash
+        run: bash bench/g11/run.sh 10 3 16 64 256 | tee results.md
+      - name: Summary
+        if: always()
+        run: |
+          {
+            cat results.md
+            echo
+            echo "## proxy-net core, same runner (ns per operation)"
+            echo
+            echo '```'
+            cat /tmp/core.txt 2>/dev/null || echo "(did not run)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp /tmp/core.txt core.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g11-bench
+          path: |
+            results.md
+            core.txt
