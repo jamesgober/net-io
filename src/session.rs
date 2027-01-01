@@ -98,8 +98,8 @@ pub trait Session: Send + 'static {
     /// there means the park timeout from now, as everywhere else.
     ///
     /// A reset during a park is not reported here: the connection closes with
-    /// `CloseReason::Io`. Where a FIN is not seen until the park ends, see
-    /// [`ParkedFin`].
+    /// [`CloseReason::PeerReset`](crate::CloseReason::PeerReset). Where a FIN is
+    /// not seen until the park ends, see [`ParkedFin`].
     fn on_peer_closed_while_parked(&mut self, cx: &mut SessionContext<'_>) -> ParkedFin {
         let _ = cx;
         ParkedFin::KeepParking

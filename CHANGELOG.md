@@ -29,6 +29,12 @@ every 0.8 program builds and behaves as before.
   runs while a flush waits for the peer: a busy chain is never closed by it, a
   peer that stops reading still is. The exchange deadline ends a chain.
 
+### Fixed
+
+- The docs of `Session::on_peer_closed_while_parked` said a reset during a park
+  closes with `CloseReason::Io`; it closes with `CloseReason::PeerReset`, as the
+  0.8.14 notes say.
+
 ## [0.8.14] - 2027-01-01
 
 A parked connection hears its peer's FIN and a reset, and still reads nothing.
