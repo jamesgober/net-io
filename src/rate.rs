@@ -102,6 +102,12 @@ impl Rate {
 
     /// Whether the peer is below the minimum rate (only after the grace period).
     pub(crate) fn too_slow(&mut self, cfg: &MinRate, now: Instant) -> bool {
+        self.too_slow_with(cfg, now, 0)
+    }
+
+    /// As `too_slow`, counting `waiting` more bytes as moved by now: bytes the peer
+    /// has sent that the owner has not read yet (D-260).
+    pub(crate) fn too_slow_with(&mut self, cfg: &MinRate, now: Instant, waiting: u64) -> bool {
         let Some(since) = self.since else {
             return false;
         };
@@ -121,7 +127,11 @@ impl Rate {
             .as_nanos()
             .saturating_sub(u128::from(self.head) * width);
         let covered = (width * (self.n as u128 - 1) + into_current).min(active.as_nanos());
-        let moved: u64 = self.buckets[..self.n].iter().map(|&b| u64::from(b)).sum();
+        let moved: u64 = self.buckets[..self.n]
+            .iter()
+            .map(|&b| u64::from(b))
+            .sum::<u64>()
+            + waiting;
         // Rounded up: at 1 B/s over 200 ms the requirement is one byte, not none, so a
         // silent peer is too slow whatever the rate and window (found by the `rate`
         // fuzz target).

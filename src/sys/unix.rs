@@ -235,6 +235,7 @@ mod c {
     pub const MSG_DONTWAIT: c_int = 0x40;
     pub const MSG_NOSIGNAL: c_int = 0x4000;
     pub const MSG_PEEK: c_int = 0x2;
+    pub const FIONREAD: std::ffi::c_ulong = 0x541B;
     pub const POLLIN: c_short = 0x1;
     pub const POLLRDHUP: c_short = 0x2000;
     pub const POLLOUT: c_short = 0x4;
@@ -390,6 +391,7 @@ mod c {
     pub const TCP_KEEPCNT: c_int = 1024;
     pub const MSG_DONTWAIT: c_int = 0x80;
     pub const MSG_PEEK: c_int = 0x2;
+    pub const FIONREAD: std::ffi::c_ulong = 0x4004_667F;
     pub const POLLIN: c_short = 0x1;
     pub const POLLOUT: c_short = 0x4;
     pub const POLLERR: c_short = 0x8;
@@ -615,6 +617,7 @@ unsafe extern "C" {
     fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
     fn shutdown(fd: c_int, how: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
     fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn getsockname(fd: c_int, addr: *mut c_void, len: *mut SockLen) -> c_int;
@@ -2422,6 +2425,19 @@ pub(crate) fn peek_one(stream: &super::Stream) -> io::Result<usize> {
     })
 }
 
+/// How many bytes wait to be read, without reading them (`FIONREAD`).
+pub(crate) fn bytes_waiting(stream: &super::Stream) -> io::Result<usize> {
+    let fd = stream.sock().as_raw_fd();
+    let mut n: c_int = 0;
+    // SAFETY: `fd` is the stream's descriptor, open for the call (`stream` is
+    // borrowed); FIONREAD writes one `int` through the pointer, which points at `n`.
+    let r = unsafe { ioctl(fd, c::FIONREAD, &raw mut n) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 /// Sets the receive timeout used by `recv` (`None` = wait forever).
 pub(crate) fn set_recv_timeout(
     stream: &super::Stream,
@@ -3511,6 +3527,7 @@ mod layout {
         }
         assert_eq!(c::MSG_DONTWAIT, libc::MSG_DONTWAIT);
         assert_eq!(c::MSG_PEEK, libc::MSG_PEEK);
+        assert_eq!(c::FIONREAD, libc::FIONREAD);
         #[cfg(target_os = "linux")]
         assert_eq!(c::POLLRDHUP, libc::POLLRDHUP);
         assert_eq!(c::POLLIN, libc::POLLIN);

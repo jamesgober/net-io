@@ -188,6 +188,10 @@ struct Conn<S> {
     recv: Recv,
     sending: Sending,
     timer: Option<TimerId>,
+    /// A deadline found this connection with its operation still out, whose result
+    /// the worker has not seen: it got one more turn (D-260). Cleared by the next
+    /// completion.
+    reprieved: bool,
     /// A zero-byte receive fired and nobody has read yet.
     readable: bool,
     /// The close reason, once closing started.
@@ -382,6 +386,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             // Cleared before the inbox and the queue are read: anything this thread
             // hands its worker from here on is seen by `wait_timeout`.
             crate::completer::clear_local_work();
+            // Before the inbox: a wake this takes from the OS queue is for work the
+            // inbox read below then finds.
+            self.take_ready();
             self.take_inbox();
             self.poll_listeners();
             self.run_commands();
@@ -430,6 +437,56 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                 self.driver.poll_next();
             }
         }
+    }
+
+    /// When a timer is due, what the OS already has ready is taken first: bytes, a
+    /// peer's FIN, room to send. A worker that was held up (a session that blocked
+    /// it, a starved host) then judges a connection by what it sent, not by how long
+    /// the worker was away; without this, every connection whose input arrived
+    /// during the stall was cut at the worker's first turn (D-260).
+    ///
+    /// Bounded by what can be in flight: a connection has at most a receive, a send
+    /// and a close out, a listener one accept, and wakes are few, so
+    /// `3 x open + listeners + 16` completions cover everything that was ready when
+    /// the turn began, however many connections the worker holds, while a peer that
+    /// floods cannot keep the worker here: each completion it causes counts against
+    /// the same bound, and the timers are judged after it. A connection whose
+    /// result lands in this turn after the drain (one started from the inbox, a
+    /// receive posted now) gets one more turn instead (`reprieve`).
+    fn take_ready(&mut self) {
+        let now_tick = self.ticks.now(self.clock.now());
+        if !self.wheel.next_expiry().is_some_and(|t| t <= now_tick) {
+            return;
+        }
+        let Some(mut done) = self.done.take() else {
+            return;
+        };
+        let bound = 3 * self.open + self.listeners.len() + 16;
+        let mut taken = 0;
+        while taken < bound {
+            let before = taken;
+            // What finished at once (a receive on a socket that already held bytes)
+            // is queued here, not in the OS: it counts as ready too.
+            while taken < bound && self.driver.take_local(&mut done) > 0 {
+                taken += done.len();
+                for c in done.drain() {
+                    self.on_completion(c);
+                }
+            }
+            if taken < bound
+                && self.driver.wait(&mut done, Some(Duration::ZERO)).is_ok()
+                && !done.is_empty()
+            {
+                taken += done.len();
+                for c in done.drain() {
+                    self.on_completion(c);
+                }
+            }
+            if taken == before {
+                break;
+            }
+        }
+        self.done = Some(done);
     }
 
     /// Until the next occupied timer slot. A worker with an injected clock also
@@ -805,6 +862,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             handing: false,
             queued: None,
             timer: None,
+            reprieved: false,
             readable: false,
             closing: None,
             posted: None,
@@ -2113,6 +2171,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             }
             return;
         }
+        if let Some(c) = self.conn(index) {
+            c.reprieved = false;
+        }
         match done.kind {
             OperationKind::Receive => self.on_receive(index, done),
             OperationKind::Send | OperationKind::SendFile => self.on_send(index, done),
@@ -2527,6 +2588,28 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
     }
 
+    /// One more turn for a connection whose deadline passed while its receive or
+    /// send is out: the OS may hold its result (bytes, a FIN, room to send) that this
+    /// worker has not taken yet, for instance a connection started from the inbox
+    /// in this turn after a stall. The next turn takes what is ready before it
+    /// judges again; a second miss ends it. The cost for one that really timed out:
+    /// one tick (D-260).
+    fn reprieve(&mut self, index: u32) {
+        let now_tick = self.ticks.now(self.clock.now());
+        let Some(c) = self.conn(index) else { return };
+        c.reprieved = true;
+        let token = c.token;
+        let id = c.timer;
+        let next = now_tick + 1;
+        let id = match id {
+            Some(id) if self.wheel.reschedule(id, next) => id,
+            _ => self.wheel.insert(next, token.0),
+        };
+        if let Some(c) = self.conn(index) {
+            c.timer = Some(id);
+        }
+    }
+
     fn fire_timers(&mut self) {
         let now_tick = self.ticks.now(self.clock.now());
         for _ in 0..TIMERS_PER_TURN {
@@ -2551,6 +2634,16 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let now = self.clock.now();
         let Some(c) = self.conn(index) else { return };
         match c.wait {
+            Wait::Handshake | Wait::Read
+                if c.recv != Recv::None && !c.reprieved && c.link.read_lapsing(now) =>
+            {
+                self.reprieve(index);
+            }
+            Wait::Flush | Wait::FlushClose
+                if c.sending != Sending::None && !c.reprieved && c.link.write_lapsing(now) =>
+            {
+                self.reprieve(index);
+            }
             Wait::Handshake | Wait::Read => match c.link.read_check(now) {
                 Ok(()) => self.arm_timer(index),
                 Err(NetError::TimedOut { kind }) if c.opened => self.timed_out(index, kind),
