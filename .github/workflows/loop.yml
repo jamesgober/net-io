@@ -13,7 +13,7 @@ permissions:
 
 env:
   LOOP_TEST: handoff_in_process
-  LOOP_RUNS: "1500"
+  LOOP_RUNS: "2500"
 
 jobs:
   loop:
@@ -22,11 +22,13 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # Other repositories wait for the same runners: two loop jobs at most.
+      max-parallel: 2
       matrix:
         os: [windows-latest]
         rust: ["1.85"]
         driver: [blocking]
-        copy: [1, 2, 3, 4]
+        copy: [1, 2]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
