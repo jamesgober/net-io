@@ -42,8 +42,9 @@ const PER_SOURCE: u32 = 4_000;
 
 /// A client connection and the upstream connection serving it, for the
 /// length of one request.
-#[derive(Default)]
 struct Pair {
+    /// The worker whose pool the pair belongs to.
+    home: u16,
     state: Mutex<PairState>,
 }
 
@@ -55,8 +56,11 @@ struct PairState {
     answer: Vec<u8>,
     client: Option<(ConnectionId, Completer)>,
     upstream: Option<(ConnectionId, Completer)>,
-    /// The upstream connection closed.
+    /// The upstream connection closed: the pair is never lent again.
     dead: bool,
+    /// The client left before its answer came: the upstream connection puts
+    /// the pair back in its pool once the answer is complete.
+    abandoned: bool,
 }
 
 impl Pair {
@@ -84,13 +88,23 @@ impl Proxy {
     }
 
     /// An idle pair of this worker, or a new one with a new upstream connection.
+    /// A pair whose upstream closed while it was idle (the idle timeout) is dropped.
     fn take(&self, cx: &SessionContext<'_>) -> Option<Arc<Pair>> {
-        if let Some(p) = self.pool(cx.worker().get()).pop() {
-            return Some(p);
+        let home = cx.worker().get();
+        loop {
+            let Some(p) = self.pool(home).pop() else {
+                break;
+            };
+            if !p.lock().dead {
+                return Some(p);
+            }
         }
         let conn = net_io::connect(self.origin).ok()?;
         let port = conn.local_addr().port();
-        let pair = Arc::new(Pair::default());
+        let pair = Arc::new(Pair {
+            home,
+            state: Mutex::new(PairState::default()),
+        });
         self.adopting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -113,7 +127,8 @@ impl Proxy {
     }
 }
 
-const BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const BAD_GATEWAY: &[u8] =
+    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 enum Role {
     Client { pair: Option<Arc<Pair>> },
@@ -150,15 +165,21 @@ impl Session for Conn {
                 let Some(end) = head_end(input.bytes()) else {
                     return Step::Read;
                 };
-                let Some(p) = self.proxy.take(cx) else {
-                    let _ = cx.output().push(BAD_GATEWAY);
-                    return Step::Close;
-                };
-                let upstream = {
+                // A pair whose upstream closed since `take` looked is dropped too.
+                let (p, upstream) = loop {
+                    let Some(p) = self.proxy.take(cx) else {
+                        let _ = cx.output().push(BAD_GATEWAY);
+                        return Step::Close;
+                    };
                     let mut st = p.lock();
+                    if st.dead {
+                        continue;
+                    }
                     st.request.extend_from_slice(&input.bytes()[..end]);
                     st.client = Some((cx.info().id, cx.completer()));
-                    st.upstream.as_ref().map(|(id, c)| (*id, c.clone()))
+                    let upstream = st.upstream.as_ref().map(|(id, c)| (*id, c.clone()));
+                    drop(st);
+                    break (p, upstream);
                 };
                 input.consume(end);
                 // Not yet open: the upstream's `on_open` sends the request.
@@ -178,6 +199,11 @@ impl Session for Conn {
                 if answer_complete(&st.answer) {
                     if let Some((id, c)) = &st.client {
                         let _ = c.post(*id, 2, 0);
+                    } else if st.abandoned {
+                        st.answer.clear();
+                        st.abandoned = false;
+                        drop(st);
+                        self.proxy.pool(p.home).push(p.clone());
                     }
                 }
                 Step::Read
@@ -216,19 +242,40 @@ impl Session for Conn {
                     let _ = cx.output().push(BAD_GATEWAY);
                     return Step::Close;
                 }
-                self.proxy.pool(cx.worker().get()).push(p);
+                self.proxy.pool(p.home).push(p);
                 Step::Write
             }
         }
     }
 
     fn on_close(&mut self, _info: &ConnectionInfo, _reason: CloseReason) {
-        if let Role::Upstream { pair: Some(p) } = &self.role {
-            let mut st = p.lock();
-            st.dead = true;
-            if let Some((id, c)) = &st.client {
-                let _ = c.post(*id, 2, 0);
+        match &mut self.role {
+            Role::Upstream { pair: Some(p) } => {
+                let mut st = p.lock();
+                st.dead = true;
+                if let Some((id, c)) = &st.client {
+                    let _ = c.post(*id, 2, 0);
+                }
             }
+            Role::Client { pair } => {
+                // Gone with a request out: the upstream finishes reading the answer
+                // and gives the pair back, unless its answer is already complete.
+                if let Some(p) = pair.take() {
+                    let mut st = p.lock();
+                    st.client = None;
+                    if st.dead {
+                        return;
+                    }
+                    if !st.answer.is_empty() && answer_complete(&st.answer) {
+                        st.answer.clear();
+                        drop(st);
+                        self.proxy.pool(p.home).push(p);
+                    } else {
+                        st.abandoned = true;
+                    }
+                }
+            }
+            Role::Upstream { pair: None } => {}
         }
     }
 }
