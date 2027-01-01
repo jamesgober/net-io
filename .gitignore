@@ -4,6 +4,8 @@
 
 # Rust / Cargo
 /target/
+/bench/g11/target/
+/bench/g11/Cargo.lock
 **/*.rs.bk
 
 # Editor & OS junk

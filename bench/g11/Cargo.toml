@@ -1,0 +1,27 @@
+# The G-11 cheap test: a plain HTTP/1.1 forwarder on net-io's reactor, with
+# client and upstream joined by posts, against nginx on one runner. Never
+# published and not part of the crate; run by .github/workflows/g11-bench.yml.
+[package]
+name = "g11-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+net-io = { path = "../.." }
+serve-net = "0.12.9"
+# The HTTP/1.1 parsing serve-net and proxy-net use, and proxy-net's core
+# (route, pick, rewrite), for the `sum` forwarder.
+http-net = { version = "0.10", default-features = false }
+proxy-net = { version = "0.9.1", default-features = false, features = ["std"] }
+
+# serve-net is built against this checkout of net-io, not the published one.
+[patch.crates-io]
+net-io = { path = "../.." }
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1

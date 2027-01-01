@@ -1,0 +1,95 @@
+name: G-11 bench
+
+# The forwarder bench (PLAN G-11): forwarders on the reactor against nginx
+# doing the same work, with allocations per request and a profile. Started by
+# hand (Actions, "G-11 bench", Run workflow) or by a push to a perf/g11 branch.
+# Numbers from a shared runner are relative: every target meets the same load,
+# origin, and machine in one job. See bench/g11/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      set:
+        description: "sum (own, sum, lean against nginx with the six fields) or plain (cross, own, reuseport, serve-net)"
+        default: "sum"
+        type: choice
+        options: ["sum", "plain"]
+      repeats:
+        description: "Repeats of every row (0: only the allocation count and the profile)"
+        default: "3"
+  push:
+    branches: ["perf/g11**"]
+    paths:
+      - "bench/g11/**"
+      - "src/**"
+      - ".github/workflows/g11-bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: G-11 cheap test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench/g11 -> target
+      - name: nginx, wrk, strace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx wrk strace
+          sudo systemctl stop nginx || true
+      - name: perf (for system call totals; the run goes on without it)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+          sudo perf stat -e raw_syscalls:sys_enter -- true
+      - name: Build
+        run: cargo build --release --manifest-path bench/g11/Cargo.toml
+      - name: The head rewrite without a network (proxy-net's core bench)
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/jamesgober/proxy-net /tmp/proxy-net
+          cd /tmp/proxy-net && cargo bench --bench core | tee /tmp/core.txt
+      - name: Each layer of the forwarder alone (one thread, canned bytes)
+        continue-on-error: true
+        run: bench/g11/target/release/g11-bench layers 127.0.0.1:9000 | tee layers.md
+      - name: Run
+        shell: bash
+        # G11_SET: "plain" (cross, own, reuseport, serve-net) or "sum" (own
+        # with the HTTP and proxy layers, against nginx setting the same fields).
+        env:
+          G11_SET: ${{ inputs.set || 'sum' }}
+          G11_REPEATS: ${{ inputs.repeats || '3' }}
+        run: bash bench/g11/run.sh 10 "$G11_REPEATS" 16 64 256 | tee results.md
+      - name: Summary
+        if: always()
+        run: |
+          {
+            cat results.md
+            echo
+            echo "## Each layer alone (ns per request)"
+            echo
+            cat layers.md 2>/dev/null || echo "(did not run)"
+            echo
+            echo "## proxy-net core, same runner (ns per operation)"
+            echo
+            echo '```'
+            cat /tmp/core.txt 2>/dev/null || echo "(did not run)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp /tmp/core.txt core.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g11-bench
+          path: |
+            results.md
+            layers.md
+            core.txt
