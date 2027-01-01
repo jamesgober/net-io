@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use common::{DRIVERS, addr, eventually};
 use net_io::{
     CloseReason, Completer, ConnectionId, ConnectionInfo, DriverKind, Input, Limits, ListenerSpec,
-    MinRate, PrefixPolicy, Server, ServerBuilder, Session, SessionContext, Step, TimeoutKind,
+    MinRate, Server, ServerBuilder, Session, SessionContext, Step, TimeoutKind,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -207,6 +207,7 @@ fn line(s: &mut TcpStream) -> Vec<u8> {
     }
 }
 
+#[cfg(feature = "reactor")]
 /// As many yielders as the descriptor limit allows, up to `want`: each takes a
 /// client and a server descriptor in this process.
 fn yielders_allowed(want: u64) -> u64 {
@@ -232,7 +233,7 @@ fn test_a_thousand_yielders_share_a_worker_with_an_echo() {
     let limits = Limits::builder()
         .max_connections(cap)
         .max_per_listener(cap)
-        .max_per_source(cap, PrefixPolicy::DEFAULT)
+        .max_per_source(cap, net_io::PrefixPolicy::DEFAULT)
         .build()
         .expect("limits");
     let s = server(DriverKind::Reactor, &shared, limits);

@@ -109,7 +109,8 @@ enum Wait {
     /// A flush, then the close.
     FlushClose,
     /// `Step::Yield`: on the worker's queue of connections to resume, for
-    /// `on_writable` at the next pass.
+    /// `on_writable` at the next pass. Only that resume or a close ends this wait,
+    /// so a connection in it is on the queue exactly once.
     Yield,
     /// A completion or the deadline.
     Park(Instant),
@@ -186,9 +187,6 @@ struct Conn<S> {
     closing: Option<CloseReason>,
     /// A completion that arrived before the session parked.
     posted: Option<(u32, u64)>,
-    /// On the worker's `yielded` queue for a `Step::Yield`: queued once however
-    /// often the session yields before its turn comes.
-    yielding: bool,
     proxy: Option<Box<ProxyWait>>,
     /// Bytes the linger may still discard.
     linger_left: u32,
@@ -469,15 +467,9 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                 return;
             };
             let wait = match self.conn(index) {
-                Some(c) if c.token == token => {
-                    let queued = std::mem::take(&mut c.yielding);
-                    if c.sending != Sending::None || c.closing.is_some() {
-                        continue;
-                    }
-                    if c.wait == Wait::Yield && !queued {
-                        // Already resumed through an earlier entry.
-                        continue;
-                    }
+                Some(c)
+                    if c.token == token && c.sending == Sending::None && c.closing.is_none() =>
+                {
                     c.wait
                 }
                 _ => continue,
@@ -494,11 +486,8 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     fn queue_yield(&mut self, index: u32) {
         let Some(c) = self.conn(index) else { return };
         c.wait = Wait::Yield;
-        if !c.yielding {
-            c.yielding = true;
-            let token = c.token;
-            self.yielded.push_back((index, token));
-        }
+        let token = c.token;
+        self.yielded.push_back((index, token));
         // Only the exchange deadline runs: no peer is being waited for.
         self.arm_timer(index);
     }
@@ -510,6 +499,8 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             let reason = c.link.reason_or(CloseReason::Io(OsErrorClass::Other(0)));
             return self.close(index, reason);
         }
+        // Off the queue: a `Yield` from this call queues it again.
+        c.wait = Wait::Flush;
         match self.call(index, |s, cx| s.on_writable(cx)) {
             Some(next) => self.run(index, next),
             None => self.close(index, CloseReason::SessionPanicked),
@@ -803,7 +794,6 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             readable: false,
             closing: None,
             posted: None,
-            yielding: false,
             proxy: None,
             linger_left: 0,
             opened: false,
