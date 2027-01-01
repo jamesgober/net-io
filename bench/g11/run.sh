@@ -292,6 +292,32 @@ if [ "$SET" = sum ]; then
         }' /tmp/g11/allocs.txt
     done
   fi
+  if [ -n "$EVENTS" ]; then
+    for t in sum lean; do
+      echo
+      echo "## Who allocates in $t (perf record on the probes with call stacks, 64 connections, 4 s): the first frame outside the allocator and the standard library"
+      echo
+      # shellcheck disable=SC2086
+      pids=(${PIDS[$t]})
+      plist=$(echo "${pids[@]}" | tr ' ' ',')
+      sudo -n perf record -q -e "$EVENTS" --call-graph dwarf,16384 -o "/tmp/g11/alloc.$t.data" -p "$plist" -- sleep 4 2>/dev/null &
+      REC=$!
+      out=$(wrk -t2 -c64 -d5s "http://127.0.0.1:${PORT[$t]}/" 2>&1)
+      wait "$REC" 2>/dev/null
+      sudo -n perf script -i "/tmp/g11/alloc.$t.data" -F event,ip,sym 2>/dev/null | awk '
+        /^[ \t]*$/ { want = 0; next }
+        !/^[ \t]+[0-9a-f]+ / { want = 1; samples++; next }
+        want {
+          sym = $0; sub(/^[ \t]*[0-9a-f]+ /, "", sym); sub(/\+0x[0-9a-f]+$/, "", sym); sub(/ \(.*\)$/, "", sym)
+          if (sym ~ /^(malloc|realloc|calloc|_int_|__libc|__rust|__rdl|\[unknown\])/) next
+          if (sym ~ /^<?(alloc|core|std)::/ || sym ~ /^<(alloc|core|std)::/) next
+          if (sym ~ /^<[a-z_]+::/ && sym !~ /^<(g11_bench|http_net|proxy_net|parse_net|net_io|serve_net)/) next
+          count[sym]++; want = 0
+        }
+        END { for (s in count) printf "%d\t%s\n", count[s], s; printf "%d\t(samples)\n", samples }' \
+        | sort -rn | head -20 | awk -F'\t' 'BEGIN { print "| allocations in the sample | first frame outside the allocator |"; print "|---:|---|" } { printf "| %s | `%s` |\n", $1, $2 }'
+    done
+  fi
   sudo -n perf probe -q --del 'probe_libc:*' 2>/dev/null
 
   for t in sum lean; do

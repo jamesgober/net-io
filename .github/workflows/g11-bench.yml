@@ -53,7 +53,9 @@ jobs:
         shell: bash
         # G11_SET: "plain" (cross, own, reuseport, serve-net) or "sum" (own
         # with the HTTP and proxy layers, against nginx setting the same fields).
-        run: G11_SET=sum bash bench/g11/run.sh 10 3 16 64 256 | tee results.md
+        env:
+          G11_REPEATS: "0"
+        run: G11_SET=sum bash bench/g11/run.sh 10 ${G11_REPEATS:-3} 16 64 256 | tee results.md
       - name: Summary
         if: always()
         run: |
