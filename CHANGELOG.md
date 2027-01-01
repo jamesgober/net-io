@@ -11,7 +11,7 @@
 
 ## [Unreleased]
 
-## [0.8.14] - 2026-12-31
+## [0.8.14] - 2027-01-01
 
 A parked connection hears its peer's FIN and a reset, and still reads nothing.
 Additive: every 0.8 program builds and behaves as before unless it overrides the
