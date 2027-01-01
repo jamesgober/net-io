@@ -1,8 +1,9 @@
 name: Loop a test
 
-# Runs one test many times on every platform, to catch a failure that shows once
-# in hundreds of runs (register R-57). Started by pushing to a `loop/` branch;
-# the test, the count, and the drivers are set below.
+# Runs one test many times, to catch a failure that shows once in hundreds of
+# runs (register R-57). Started by pushing to a `loop/` branch; the test, the
+# count, and the platforms are set below. The rest of the suite runs in a loop
+# beside it, as in a full test run, where the first failure came.
 on:
   push:
     branches: ["loop/**"]
@@ -23,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        rust: [stable, "1.85"]
+        rust: ["1.85"]
         driver: [blocking]
-        copy: [1, 2]
+        copy: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -33,15 +34,27 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - name: Build
         shell: bash
-        run: cargo test --all-features --test "$LOOP_TEST" --no-run
+        # The test programs are run directly below: two cargo commands would wait
+        # for each other's lock on the target directory.
+        run: |
+          cargo test --all-features --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sed 's#\\\\#/#g' > bins.txt
+          cat bins.txt
+      - name: Company
+        shell: bash
+        run: |
+          grep -v "$LOOP_TEST" bins.txt > others.txt
+          nohup bash -c 'while true; do while read -r b; do "$b" -q > /dev/null 2>&1; done < others.txt; done' > /dev/null 2>&1 &
+          echo "the rest of the suite runs in a loop"
       - name: Loop
         shell: bash
         env:
           NET_IO_HANDOFF_DRIVER: ${{ matrix.driver }}
         run: |
+          bin=$(grep "$LOOP_TEST" bins.txt | head -1)
           failed=0
           for i in $(seq 1 "$LOOP_RUNS"); do
-            if ! cargo test -q --all-features --test "$LOOP_TEST" > out.txt 2>&1; then
+            if ! "$bin" -q > out.txt 2>&1; then
               failed=$((failed + 1))
               echo "::group::run $i failed"
               cat out.txt
@@ -50,7 +63,7 @@ jobs:
             fi
           done
           echo "$failed of $LOOP_RUNS runs failed"
-          echo "### ${{ matrix.os }} / ${{ matrix.rust }} / ${{ matrix.driver }}: $failed of $LOOP_RUNS runs failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.os }} / ${{ matrix.rust }} / ${{ matrix.driver }} / ${{ matrix.copy }}: $failed of $LOOP_RUNS runs failed" >> "$GITHUB_STEP_SUMMARY"
           if [ -f failures.txt ]; then
             { echo '```'; head -c 60000 failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
