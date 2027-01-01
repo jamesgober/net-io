@@ -1,0 +1,39 @@
+name: Close trace
+
+# Throwaway: times each part of a close. Started by pushing this branch; never merged.
+on:
+  push:
+    branches: ["loop/close-trace"]
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    name: Close trace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Other repositories wait for the same runners: one job at a time.
+      max-parallel: 1
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85"
+      - name: Build
+        run: cargo test --all-features --test close_trace --no-run
+      - name: Trace
+        shell: bash
+        run: |
+          for round in 1 2 3; do
+            for driver in reactor blocking; do
+              echo "## round $round: $driver" | tee -a trace.md
+              NET_IO_CT_DRIVER=$driver cargo test -q --all-features --test close_trace -- --nocapture 2>/dev/null \
+                | grep -v "^running\|^test result\|^\.$\|^$" | tee -a trace.md
+            done
+          done
+          { echo '```'; cat trace.md; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

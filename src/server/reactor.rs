@@ -399,9 +399,11 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             let Some(mut done) = self.done.take() else {
                 return Ended::WaitFailed;
             };
+            crate::closetrace::mark(u64::MAX, 10, timeout.map_or(u64::MAX, |t| t.as_micros() as u64));
             if self.driver.wait(&mut done, timeout).is_err() {
                 return Ended::WaitFailed;
             }
+            crate::closetrace::mark(u64::MAX, 11, done.len() as u64);
             begin_turn();
             self.bulk_sent = 0;
             self.resume_yielded();
@@ -1597,7 +1599,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                     self.watch_park(index);
                     return self.arm_timer(index);
                 }
-                Step::Close => match self.flush(index, Wait::FlushClose) {
+                Step::Close => match { crate::closetrace::mark(c.link.info.id.get(), 1, 0); self.flush(index, Wait::FlushClose) } {
                     Flushed::Done => return self.session_closed(index),
                     Flushed::Waiting => return,
                 },
@@ -1612,6 +1614,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     fn session_closed(&mut self, index: u32) {
         let draining = self.shared.is_draining();
         let Some(c) = self.conn(index) else { return };
+        crate::closetrace::mark(c.link.info.id.get(), 2, 0);
         let reason = if draining {
             CloseReason::Drained
         } else if c.link.peer_closed {
@@ -2100,6 +2103,11 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
 
     fn on_completion(&mut self, done: Completion) {
         let index = (done.token.0 & 0xFFFF_FFFF) as u32;
+        if let Some(Some(c)) = self.slots.get(index as usize).map(|s| s.conn.as_ref()) {
+            if c.wait == Wait::FlushClose && matches!(done.kind, OperationKind::Send | OperationKind::SendFile) {
+                crate::closetrace::mark(c.link.info.id.get(), 9, 0);
+            }
+        }
         let current = self
             .slots
             .get(index as usize)
@@ -2126,6 +2134,10 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let kind = std::mem::replace(&mut c.recv, Recv::None);
         let wait = c.wait;
         let closing = c.closing.is_some();
+        if closing {
+            let n = match &done.result { Ok(n) => *n as u64, Err(_) => u64::MAX >> 16 };
+            crate::closetrace::mark(c.link.info.id.get(), 5, (n << 8) | kind as u64);
+        }
         let n = match done.result {
             Ok(n) => n,
             #[cfg(unix)]
@@ -2801,7 +2813,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         }
         match self.call(index, |s, cx| s.on_drain(cx)) {
             None => self.close(index, CloseReason::SessionPanicked),
-            Some(Step::Close) => match self.flush(index, Wait::FlushClose) {
+            Some(Step::Close) => match { if let Some(c) = self.conn(index) { crate::closetrace::mark(c.link.info.id.get(), 1, 1); } self.flush(index, Wait::FlushClose) } {
                 Flushed::Done => self.close(index, reason),
                 Flushed::Waiting => {}
             },
@@ -2873,6 +2885,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             // A flush then close lingers in any phase: the peer's request may be
             // crossing it, seen or not (D-182, D-202).
             let linger = c.link.begin_graceful_close(c.readable || soft.is_some());
+            crate::closetrace::mark(c.link.info.id.get(), 3, (u64::from(linger) << 8) | (c.recv as u64) | ((c.sending != Sending::None) as u64) << 16);
             if linger && c.sending == Sending::None {
                 let until = c.link.now() + soft.unwrap_or(c.link.limits.graceful_linger);
                 c.linger_left = c.link.limits.graceful_linger_bytes;
@@ -2893,6 +2906,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         };
         let Some(c) = self.conn(index) else { return };
         c.recv = Recv::Discard;
+        crate::closetrace::mark(c.link.info.id.get(), 4, 0);
         let token = c.token;
         self.submit_receive(index, token, buffer);
     }
@@ -2940,6 +2954,8 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         let Some(mut c) = self.slots[index as usize].conn.take() else {
             return;
         };
+        let trace_id = c.link.info.id.get();
+        crate::closetrace::mark(trace_id, 6, 0);
         if let Some(id) = c.timer.take() {
             self.wheel.cancel(id);
         }
@@ -2986,6 +3002,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         // The ticket comes back with the gate's `closed`; keep the cell.
         let erased = link.gate.take();
         let reason = link.finish_reactor(reason);
+        crate::closetrace::mark(trace_id, 7, 0);
         if let Some(mut g) = erased {
             g.close(&info, reason);
             if let Ok(cell) = g.into_any().downcast::<GateCell<G>>() {
@@ -3009,6 +3026,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         if let Some(mut session) = c.session.take() {
             let _ = guarded(|| session.on_close(&info, reason));
         }
+        crate::closetrace::mark(trace_id, 8, 0);
         if let Some(mut facts) = info.proxy {
             if Arc::get_mut(&mut facts).is_some() && self.facts_pool.len() < 4 {
                 self.facts_pool.push(facts);
