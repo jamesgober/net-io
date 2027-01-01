@@ -1,0 +1,51 @@
+name: Before and after
+
+# One bench at two commits on one runner, run in turn, so the runner's speed
+# is the same for both: the base (main) and this branch's head. Started by
+# pushing to an `ab/` branch; never merged.
+on:
+  push:
+    branches: ["ab/**"]
+
+permissions:
+  contents: read
+
+env:
+  BENCH: echo
+  ROUNDS: "6"
+
+jobs:
+  ab:
+    name: Before and after (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both
+        shell: bash
+        run: |
+          git worktree add ../before origin/main
+          # The bench from this branch in both, so only the library differs.
+          cp benches/"$BENCH".rs ../before/benches/
+          (cd ../before && cargo bench --bench "$BENCH" --no-run)
+          cargo bench --bench "$BENCH" --no-run
+      - name: Run in turn
+        shell: bash
+        run: |
+          for i in $(seq 1 "$ROUNDS"); do
+            for side in before after; do
+              dir=.
+              [ "$side" = before ] && dir=../before
+              echo "## round $i: $side" | tee -a results.md
+              (cd "$dir" && cargo bench -q --bench "$BENCH" 2>/dev/null) | tee -a results.md
+            done
+          done
+          { echo '```'; cat results.md; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
