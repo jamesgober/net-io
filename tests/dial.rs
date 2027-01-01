@@ -744,8 +744,10 @@ fn test_dials_are_allowed_during_a_drain_and_refused_once_stopping() {
     let log = Arc::new(Log::default());
     let server = server(&log);
     let (l, a) = upstream();
-    // A client keeps the drain open.
+    // A client keeps the drain open, once the server has taken it: a connection
+    // still in the backlog is not open, and a drain with nothing open ends at once.
     let mut c = client(addr(&server));
+    assert!(eventually(WAIT, || server.stats().open == 1));
     let handle = server.handle();
     let drainer = std::thread::spawn(move || {
         let r = server.drain(Instant::now() + Duration::from_millis(800));
