@@ -1,0 +1,56 @@
+name: Loop a test
+
+# Runs one test many times on every platform, to catch a failure that shows once
+# in hundreds of runs (register R-57). Started by pushing to a `loop/` branch;
+# the test, the count, and the drivers are set below.
+on:
+  push:
+    branches: ["loop/**"]
+
+permissions:
+  contents: read
+
+env:
+  LOOP_TEST: handoff_in_process
+  LOOP_RUNS: "400"
+
+jobs:
+  loop:
+    name: Loop (${{ matrix.os }} / ${{ matrix.rust }} / ${{ matrix.driver }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable, "1.85"]
+        driver: [blocking, reactor]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - name: Build
+        shell: bash
+        run: cargo test --all-features --test "$LOOP_TEST" --no-run
+      - name: Loop
+        shell: bash
+        env:
+          NET_IO_HANDOFF_DRIVER: ${{ matrix.driver }}
+        run: |
+          failed=0
+          for i in $(seq 1 "$LOOP_RUNS"); do
+            if ! cargo test -q --all-features --test "$LOOP_TEST" > out.txt 2>&1; then
+              failed=$((failed + 1))
+              echo "::group::run $i failed"
+              cat out.txt
+              echo "::endgroup::"
+              grep -A40 "panicked at" out.txt >> failures.txt
+            fi
+          done
+          echo "$failed of $LOOP_RUNS runs failed"
+          echo "### ${{ matrix.os }} / ${{ matrix.rust }} / ${{ matrix.driver }}: $failed of $LOOP_RUNS runs failed" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f failures.txt ]; then
+            { echo '```'; head -c 60000 failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          [ "$failed" -eq 0 ]
