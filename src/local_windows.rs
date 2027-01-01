@@ -19,6 +19,7 @@ use crate::id::{ConnectionId, ListenerId};
 use crate::info::{ConnectionInfo, Endpoint, Origin, PeerCredentials, Transport, UnixPath};
 use crate::limits::Limits;
 use crate::link::{ClockRef, Link, WakeSource};
+use crate::local::UnixConnectOptions;
 use crate::opts::LocalOptions;
 use crate::proxy::ProxyMode;
 use crate::session::Phase;
@@ -233,7 +234,12 @@ impl UnixListener {
             match outcome {
                 Accepted::Conn(stream) => {
                     let info = self.info_of(&stream, crate::id::issue_single(), Instant::now());
-                    let conn = UnixConnection::from_stream(stream, info.clone(), Phase::Idle);
+                    let conn = UnixConnection::from_stream(
+                        stream,
+                        info.clone(),
+                        Phase::Idle,
+                        &Limits::default(),
+                    );
                     return Ok(Some((conn, info)));
                 }
                 Accepted::Skipped(_) => {}
@@ -331,8 +337,13 @@ pub struct UnixConnection {
 }
 
 impl UnixConnection {
-    fn from_stream(stream: TcpStream, info: ConnectionInfo, phase: Phase) -> UnixConnection {
-        let limits = Arc::new(Limits::default().effective(DriverKind::Blocking));
+    fn from_stream(
+        stream: TcpStream,
+        info: ConnectionInfo,
+        phase: Phase,
+        limits: &Limits,
+    ) -> UnixConnection {
+        let limits = Arc::new(limits.effective(DriverKind::Blocking));
         UnixConnection {
             inner: TcpConnection::from_link(Link::new(
                 sys::Stream::Tcp(stream),
@@ -353,6 +364,26 @@ impl UnixConnection {
     /// `NotFound` (no socket, or nobody listening), `PermissionDenied`,
     /// `PathTooLong`, `Unsupported` (an older Windows), `Os`.
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<UnixConnection, NetError> {
+        UnixConnection::connect_with(path, UnixConnectOptions::new())
+    }
+
+    /// Connects with `options`: the connection has their limits. Windows takes no
+    /// send timeout on a connect, so their timeout is not used here.
+    ///
+    /// # Errors
+    ///
+    /// As [`UnixConnection::connect`]; `InvalidConfig { field: "timeout" }` for a
+    /// zero timeout, as on Unix.
+    pub fn connect_with<P: AsRef<Path>>(
+        path: P,
+        options: UnixConnectOptions,
+    ) -> Result<UnixConnection, NetError> {
+        if options.timeout.is_zero() {
+            return Err(NetError::InvalidConfig {
+                field: "timeout",
+                reason: ConfigReason::Zero,
+            });
+        }
         let bytes = path_bytes(path.as_ref())?;
         let shared = Arc::new(UnixPath::new(bytes).ok_or(NetError::PathTooLong {
             max: sys::UNIX_PATH_MAX,
@@ -377,7 +408,23 @@ impl UnixConnection {
             credentials_of(&stream),
             Instant::now(),
         );
-        Ok(UnixConnection::from_stream(stream, info, Phase::Receiving))
+        Ok(UnixConnection::from_stream(
+            stream,
+            info,
+            Phase::Receiving,
+            &options.limits,
+        ))
+    }
+
+    /// Whether the connection is still usable, without reading: `Open` (quiet),
+    /// `Readable` (bytes queued), `PeerClosed` (the peer closed with nothing queued
+    /// before it).
+    ///
+    /// # Errors
+    ///
+    /// As [`TcpConnection::probe`].
+    pub fn probe(&mut self) -> Result<crate::tcp::Health, NetError> {
+        self.inner.probe()
     }
 
     /// One receive; `Ok(0)` means the peer closed its side.

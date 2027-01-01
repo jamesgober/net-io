@@ -11,6 +11,27 @@
 
 ## [Unreleased]
 
+## [0.8.16] - 2027-01-01
+
+A Unix socket as an upstream: a connect with the caller's timeout and limits,
+`probe`, and the standard stream after a peer check. Additive: every 0.8 program
+builds and behaves as before.
+
+### Added
+
+- `UnixConnection::connect_with` and `UnixConnectOptions`: the connect waits at
+  most the caller's timeout for a listener whose backlog is full (10 s before),
+  and the connection has the caller's limits. Windows takes no send timeout on a
+  connect and does not use it.
+- `UnixConnection::probe`, as `TcpConnection::probe`: `Open`, `Readable`, or
+  `PeerClosed`, without reading.
+- `UnixConnection::into_std_if` (Unix): gives the socket up as a blocking
+  `std::os::unix::net::UnixStream` once the caller's check accepts the peer's
+  credentials; there is no way to the stream without that check. Nothing is
+  written, shut down, or read on the way out, and a kill handle taken earlier
+  does nothing to the stream. A refusal, a kill, or bytes already read ahead
+  give the connection back in `IntoStdFailed`.
+
 ## [0.8.15] - 2027-01-01
 
 `Step::Yield`: a session can give a reactor worker back between turns. Additive:
@@ -1018,7 +1039,8 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.15...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.16...HEAD
+[0.8.16]: https://github.com/jamesgober/net-io/compare/v0.8.15...v0.8.16
 [0.8.15]: https://github.com/jamesgober/net-io/compare/v0.8.14...v0.8.15
 [0.8.14]: https://github.com/jamesgober/net-io/compare/v0.8.13...v0.8.14
 [0.8.13]: https://github.com/jamesgober/net-io/compare/v0.8.12...v0.8.13

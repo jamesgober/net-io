@@ -2521,6 +2521,9 @@ impl Drop for UnixListener;   // removes its path only if it is still the file t
 pub struct UnixConnection { /* owned socket, ConnectionInfo, limits, kill state */ }
 impl UnixConnection {
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<UnixConnection, NetError>;
+    pub fn connect_with<P: AsRef<Path>>(path: P, options: UnixConnectOptions) -> Result<UnixConnection, NetError>;
+    pub fn probe(&mut self) -> Result<Health, NetError>;
+    #[cfg(unix)] pub fn into_std_if<F: FnOnce(&PeerCredentials) -> bool>(self, allow: F) -> Result<std::os::unix::net::UnixStream, IntoStdFailed>;
     pub fn recv(&mut self, buf: &mut [u8]) -> Result<usize, NetError>;
     pub fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), NetError>;
     pub fn send(&mut self, buf: &[u8]) -> Result<usize, NetError>;
@@ -2538,6 +2541,9 @@ impl UnixConnection {
     #[cfg(unix)] pub fn send_descriptors(&mut self, body: &[u8], descriptors: &[BorrowedFd<'_>]) -> Result<(), NetError>;
     #[cfg(unix)] pub fn recv_descriptors(&mut self, body: &mut [u8], into: &mut Descriptors) -> Result<usize, NetError>;
 }
+#[must_use] pub struct UnixConnectOptions { /* timeout, limits */ }
+impl UnixConnectOptions { pub fn new() -> Self; pub fn timeout(self, total: Duration) -> Self; pub fn limits(self, limits: Limits) -> Self; }
+#[cfg(unix)] pub struct IntoStdFailed { pub error: NetError, pub conn: Option<UnixConnection> }   // Display, Error, Into<NetError>
 #[cfg(unix)] pub struct Descriptors { /* fixed capacity 64 OwnedFd */ }
 #[cfg(unix)] impl Descriptors { pub fn new() -> Self; pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool; pub fn take(&mut self) -> impl Iterator<Item = OwnedFd> + '_; }
 impl Read for UnixConnection; impl Write for UnixConnection; impl Drop for UnixConnection;   // as TcpConnection
@@ -2565,6 +2571,9 @@ impl LocalOptions {
 | `Drop` | unlinks the path only if `lstat` still shows the inode this listener created, never a replacement someone else bound | none (event) | P1 | 1 | `0.4.0` |
 | `UnixConnection` IO | as `TcpConnection`: the same connection core, limits, deadlines, kill handle, and close behaviour (decision D-093) | as `TcpConnection` | P1 | 1 | `0.4.0` |
 | `UnixConnection::connect` | blocking connect; a full backlog waits up to 10 s (`SO_SNDTIMEO`); no socket at the path and a socket nobody listens on are both `NotFound` (decision D-092) | `NotFound`, `PermissionDenied`, `TimedOut { kind: Connect }`, `PathTooLong` | P1 | 1 | `0.4.0` |
+| `UnixConnection::connect_with`, `UnixConnectOptions` | as `connect`, with the caller's timeout for a full backlog (`SO_SNDTIMEO`; Linux waits, macOS and FreeBSD refuse at once as `NotFound`; Windows takes no send timeout on a connect and does not use it) and the caller's limits (D-253) | as `connect`; `InvalidConfig { field: "timeout" }` for zero | P1 | 1 | `0.8.16` |
+| `UnixConnection::probe` | as `TcpConnection::probe`: one non-blocking 1-byte peek after a zero-timeout wait; `Open`, `Readable`, `PeerClosed` (D-253) | as `TcpConnection::probe` | P1 | 1 | `0.8.16` |
+| `UnixConnection::into_std_if` | Unix: gives the socket up as a blocking `UnixStream` with no timeouts once `allow` accepts the peer's credentials (read at connect); nothing written, shut down, or read; the kill slot is retired first, so an earlier `KillHandle` does nothing; on refusal the connection comes back in `IntoStdFailed` (D-253) | `PermissionDenied { what: "peer credentials" }`, `Unsupported`, `InvalidConfig { field: "connection" }` (bytes read ahead), `Killed`, `Closed`, `Os` | P1 | 1 | `0.8.16` |
 | `peer_credentials` | see [`PeerCredentials`](#peercredentials) | `Unsupported` | P1 | 2 | `0.4.0` (Windows `0.5.0`) |
 | `send_descriptors`, `recv_descriptors` | `SCM_RIGHTS`, at most 64 descriptors per message, attached to the first byte of a non-empty body that is sent in full (one gate check for the body); received through the connection's normal read path (deadlines, kill, drain), close-on-exec (`MSG_CMSG_CLOEXEC` on Linux; on macOS `FD_CLOEXEC` right after the receive, so a `fork` plus `exec` on another thread in between can inherit one); a truncated control message (`MSG_CTRUNC`) closes every descriptor received and fails the connection, since its bytes can no longer be framed (decision D-094); on a TLS connection both are `Unsupported` | `Handoff(Truncated)`, `InvalidConfig` (empty body, more than 64), `Unsupported`, `Os` | P0 | 3 | `0.4.0` |
 | Windows AF_UNIX | `UnixListener` (`bind`, `bind_with`, `accept`, `accept_timeout`) and `UnixConnection` on Windows 10 1803+: stream sockets only, no descriptor passing, no `bind_atomic`; permissions are NTFS ACLs, and the mode, owner, group, and `require_uid` options are refused; a socket file nobody listens on is deleted before rebinding | `Unsupported` on older Windows or for those options | P2 | 2 | `0.5.0` |

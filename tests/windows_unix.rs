@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use common::eventually;
 use net_io::{
-    AllowAll, CloseReason, ConnectionInfo, DriverKind, Input, ListenerSpec, LocalOptions, NetError,
-    ServerBuilder, Session, SessionContext, Step, Transport, UnixConnection, UnixListener,
+    AllowAll, CloseReason, ConfigReason, ConnectionInfo, DriverKind, Health, Input, Limits,
+    ListenerSpec, LocalOptions, NetError, ServerBuilder, Session, SessionContext, Step, Transport,
+    UnixConnectOptions, UnixConnection, UnixListener,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -203,4 +204,50 @@ fn test_under_a_server_on_both_drivers() {
         );
         assert_eq!(server.stats().closed_for(CloseReason::PeerClosed), 1);
     }
+}
+
+#[test]
+fn test_connect_with_refuses_a_zero_timeout_and_applies_limits() {
+    let p = path();
+    let listener = UnixListener::bind(&p).expect("bind");
+    let err = UnixConnection::connect_with(&p, UnixConnectOptions::new().timeout(Duration::ZERO))
+        .expect_err("zero timeout");
+    assert!(
+        matches!(
+            err,
+            NetError::InvalidConfig {
+                field: "timeout",
+                reason: ConfigReason::Zero
+            }
+        ),
+        "{err:?}"
+    );
+    let limits = Limits::builder()
+        .read_timeout(Duration::from_millis(200))
+        .build()
+        .expect("limits");
+    let mut client = UnixConnection::connect_with(&p, UnixConnectOptions::new().limits(limits))
+        .expect("connect");
+    let (_server, _) = listener.accept().expect("accept");
+    let t = std::time::Instant::now();
+    let mut b = [0u8; 1];
+    let err = client.recv(&mut b).expect_err("read timeout");
+    assert!(matches!(err, NetError::TimedOut { .. }), "{err:?}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
+#[test]
+fn test_probe_tells_open_readable_and_peer_closed() {
+    let p = path();
+    let listener = UnixListener::bind(&p).expect("bind");
+    let mut client = UnixConnection::connect(&p).expect("connect");
+    let (mut server, _) = listener.accept().expect("accept");
+    assert_eq!(client.probe().expect("probe"), Health::Open);
+    server.send_all(b"x").expect("send");
+    assert!(eventually(WAIT, || client.probe().expect("probe") == Health::Readable));
+    let mut b = [0u8; 1];
+    client.recv_exact(&mut b).expect("recv");
+    drop(server);
+    assert!(eventually(WAIT, || client.probe().expect("probe")
+        == Health::PeerClosed));
 }
