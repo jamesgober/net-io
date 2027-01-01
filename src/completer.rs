@@ -22,14 +22,17 @@ thread_local! {
 }
 
 /// Marks this thread as the reactor worker that owns `queue`, until the guard drops.
+#[cfg(feature = "reactor")]
 pub(crate) fn enter_worker(queue: &Arc<CompleterShared>) -> WorkerThread {
     ON_WORKER.with(|w| w.set(Arc::as_ptr(queue)));
     WorkerThread(())
 }
 
 /// Clears the mark `enter_worker` set.
+#[cfg(feature = "reactor")]
 pub(crate) struct WorkerThread(());
 
+#[cfg(feature = "reactor")]
 impl Drop for WorkerThread {
     fn drop(&mut self) {
         ON_WORKER.with(|w| w.set(std::ptr::null()));
@@ -48,11 +51,13 @@ pub(crate) fn note_local_work() {
 }
 
 /// Whether this thread gave its own worker something since `clear_local_work`.
+#[cfg(feature = "reactor")]
 pub(crate) fn local_work() -> bool {
     LOCAL_WORK.with(std::cell::Cell::get)
 }
 
 /// Called by the worker when it is about to look at its inbox and queue.
+#[cfg(feature = "reactor")]
 pub(crate) fn clear_local_work() {
     LOCAL_WORK.with(|w| w.set(false));
 }
