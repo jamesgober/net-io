@@ -7,6 +7,10 @@
 //! - Lazy extension: moving a deadline later only stores it. The entry stays
 //!   where it is and is placed again when its old slot comes up, so a read
 //!   that pushes the idle deadline costs one store.
+//! - Moving a deadline earlier moves the entry only when the new deadline is
+//!   before the slot the entry sits in. A connection whose timer goes from its
+//!   idle deadline to its write deadline and back on every request leaves the
+//!   entry in the write deadline's slot: one store per change, no relink.
 //! - A timer never fires before its deadline.
 //! - Tickless: [`Wheel::next_expiry`] finds the next occupied slot with a
 //!   64-bit occupancy map per level, so a quiet worker sleeps in the kernel.
@@ -104,6 +108,9 @@ pub(crate) struct Wheel {
     /// Every slot before this tick has been processed.
     elapsed: u64,
     live: usize,
+    /// How often `reschedule` moved an entry (tests only).
+    #[cfg(test)]
+    relinks: u64,
 }
 
 /// A fired timer.
@@ -126,6 +133,8 @@ impl Wheel {
             due_tail: NONE,
             elapsed: 0,
             live: 0,
+            #[cfg(test)]
+            relinks: 0,
         }
     }
 
@@ -158,18 +167,47 @@ impl Wheel {
     }
 
     /// Moves a timer's deadline; `false` when it already fired or was
-    /// cancelled. Later is one store (lazy extension); earlier moves the entry.
+    /// cancelled. A deadline at or after the start of the entry's slot is one
+    /// store: the slot comes up first and places the entry again, so it never
+    /// fires early. Only a deadline before that start moves the entry.
     pub(crate) fn reschedule(&mut self, id: TimerId, deadline: u64) -> bool {
         if !self.is_live(id) {
             return false;
         }
-        let current = self.entries[id.index as usize].deadline;
-        self.entries[id.index as usize].deadline = deadline;
-        if deadline < current {
+        let e = &mut self.entries[id.index as usize];
+        e.deadline = deadline;
+        let place = e.place;
+        if deadline < self.start_of(place) {
+            #[cfg(test)]
+            {
+                self.relinks += 1;
+            }
             self.unlink(id.index);
             self.place(id.index);
         }
         true
+    }
+
+    /// The first tick the entries of `place` can be looked at: a slot's start,
+    /// the top level's next rotation for the overflow list, now for the due list.
+    fn start_of(&self, place: Place) -> u64 {
+        match place {
+            // An entry in level `l` shares every digit above `l` with `elapsed`, which
+            // cannot pass an occupied slot it has not opened: the slot starts at those
+            // digits, the slot's own digit, and zeros below.
+            Place::Slot(level, slot) => {
+                let shift = SLOT_BITS * u32::from(level);
+                let above = shift + SLOT_BITS;
+                let high = if above >= 64 {
+                    0
+                } else {
+                    (self.elapsed >> above) << above
+                };
+                high | (u64::from(slot) << shift)
+            }
+            Place::Overflow => self.top_boundary(),
+            Place::Due | Place::Free => 0,
+        }
     }
 
     /// Whether the timer is still waiting.
@@ -562,6 +600,45 @@ mod tests {
         assert!(w.is_live(id));
         assert!(drain(&mut w, 499).is_empty());
         assert_eq!(drain(&mut w, 500), vec![1]);
+    }
+
+    /// A connection's timer goes from its idle deadline to its write deadline and
+    /// back on every request, each a little later than the last: after the first
+    /// move the entry stays in the write deadline's slot, and it still fires at
+    /// the last deadline set, not before.
+    #[test]
+    fn test_idle_and_write_deadlines_in_turn_relink_once() {
+        let mut w = Wheel::with_capacity(1);
+        let (idle, write) = (60_000, 30_000);
+        let id = w.insert(idle, 1);
+        let mut now = 0;
+        for _ in 0..10_000 {
+            now += 1;
+            assert!(w.reschedule(id, now + write));
+            assert!(w.reschedule(id, now + idle));
+            assert!(w.pop_expired(now).is_none());
+        }
+        assert_eq!(w.relinks, 1);
+        let last = now + idle;
+        assert!(drain(&mut w, last - 1).is_empty());
+        assert_eq!(drain(&mut w, last), vec![1]);
+    }
+
+    /// Earlier than the slot's start in every level, and in the overflow list: the
+    /// entry moves and fires on time.
+    #[test]
+    fn test_an_earlier_deadline_in_any_level_fires_on_time() {
+        for far in [5u64, 100, 5_000, 300_000, 20_000_000, 1 << 37] {
+            let mut w = Wheel::with_capacity(1);
+            let _ = w.pop_expired(3);
+            let id = w.insert(far + 10, 1);
+            assert!(w.reschedule(id, 4));
+            assert_eq!(drain(&mut w, 4), vec![1], "from {far}");
+            let id = w.insert(far + 10, 2);
+            assert!(w.reschedule(id, far / 2 + 5));
+            assert!(drain(&mut w, far / 2 + 4).is_empty(), "from {far}");
+            assert_eq!(drain(&mut w, far / 2 + 5), vec![2], "from {far}");
+        }
     }
 
     #[test]

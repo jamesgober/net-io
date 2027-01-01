@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The reactor's timer wheel no longer relinks a connection's timer when it goes from the idle deadline to the write deadline on every request: an earlier deadline moves the entry only when it is before the entry's slot (D-258).
+
 ## [0.8.18] - 2027-01-01
 
 Dialed connections: a server opens outgoing TCP connections on its own event
