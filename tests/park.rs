@@ -250,10 +250,13 @@ fn ends(s: &mut TcpStream) -> bool {
 }
 
 /// Whether a FIN behind bytes sent during the park is seen while parked.
+const BLOCKING_SEES_FIN_BEHIND_BYTES: bool = cfg!(target_os = "linux");
+const REACTOR_SEES_FIN_BEHIND_BYTES: bool = cfg!(unix);
+
 fn sees_fin_behind_bytes(driver: DriverKind) -> bool {
     match driver {
-        DriverKind::Blocking => cfg!(target_os = "linux"),
-        _ => cfg!(unix),
+        DriverKind::Blocking => BLOCKING_SEES_FIN_BEHIND_BYTES,
+        _ => REACTOR_SEES_FIN_BEHIND_BYTES,
     }
 }
 

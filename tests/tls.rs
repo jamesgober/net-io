@@ -1505,9 +1505,12 @@ fn test_a_tls_close_during_a_park_is_reported() {
         let fin = Instant::now();
         c.0.write_all(&[0, 0]).expect("close_notify");
         c.0.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        // Where a park watches for a hangup that bytes in front do not hide.
+        const BLOCKING: bool = cfg!(target_os = "linux");
+        const REACTOR: bool = cfg!(unix);
         let reported = match driver {
-            DriverKind::Blocking => cfg!(target_os = "linux"),
-            _ => cfg!(unix),
+            DriverKind::Blocking => BLOCKING,
+            _ => REACTOR,
         };
         if reported {
             assert!(
