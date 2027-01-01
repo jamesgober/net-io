@@ -183,12 +183,22 @@ fn write_answer(client: &mut ServerConn, answer: &mut Answer, out: &mut Vec<u8>)
         }
         response = response.header(name, value);
     }
-    response = response.body(std::mem::take(&mut answer.body));
-    if answer.chunked {
-        response = response.chunked();
-    }
     out.clear();
-    client.respond(&response, out).is_ok()
+    if answer.chunked {
+        // A chunked response is streamed: the head, then the body as a
+        // chunk, then the last chunk.
+        response = response.chunked();
+        client.respond(&response, out).is_ok()
+            && client.send_body(&answer.body, out).is_ok()
+            && client.end_body(out).is_ok()
+            && {
+                answer.body.clear();
+                true
+            }
+    } else {
+        response = response.body(std::mem::take(&mut answer.body));
+        client.respond(&response, out).is_ok()
+    }
 }
 
 // --- The forwarder ---------------------------------------------------------

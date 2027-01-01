@@ -115,13 +115,14 @@ if [ "$SET" = sum ]; then
   echo "The origin's two answers, through nginx:"
   for p in / /chunked; do
     printf '%s: ' "$p"
-    curl -s -D - -o /dev/null "http://127.0.0.1:8081$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
+    curl -s --max-time 3 -D - -o /dev/null "http://127.0.0.1:8081$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
     echo
   done
   echo "And through sum:"
   for p in / /chunked; do
     printf '%s: ' "$p"
-    curl -s -D - -o /dev/null "http://127.0.0.1:8094$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
+    curl -s --max-time 3 -D - -o /dev/null "http://127.0.0.1:8094$p" | grep -i -E '^(content-length|transfer-encoding)' | tr -d '\r' | tr '\n' ' '
+    printf 'body "%s"' "$(curl -s --max-time 3 "http://127.0.0.1:8094$p")"
     echo
   done
   echo
