@@ -15,6 +15,7 @@ With `G11_SET=sum` (the default on CI):
 | `sum` | `own` plus what a real forwarder does: http-net parsing both sides with serve-net's default limits, proxy-net's route, pick, and request and response rewrites, the answer in the framing it came in |
 | `lean` | `sum` with no allocation per request; see the top of `src/sum.rs` for what it changes |
 | `*-chunked` | the same, with the origin's answer chunked |
+| `*-16k`, `*-64k` | nginx, `own`, `sum`, and `lean` with a 16 KiB or 64 KiB answer: where a body copy shows. The forwarders hold up to 256 KiB of output per connection (`Limits::output_budget`), and nginx gets 256 KiB of proxy buffers, so neither writes to disk |
 
 After the rows: allocations per request (perf uprobes on libc's `malloc`, `calloc`, and `realloc`), and a profile of `sum` and `lean` by function.
 

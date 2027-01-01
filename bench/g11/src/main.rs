@@ -48,6 +48,10 @@ use net_io::{
 /// default.
 const PER_SOURCE: u32 = 4_000;
 
+/// Output a connection may hold: room for the 64 KiB answer and its head
+/// (net-io's default is 64 KiB).
+const OUTPUT_BUDGET: u32 = 256 * 1024;
+
 /// A client connection and the upstream connection serving it, for the
 /// length of one request.
 struct Pair {
@@ -327,6 +331,8 @@ fn proxy(listen: SocketAddr, origin: SocketAddr, workers: u16, own: bool, reuse_
     });
     let limits = Limits::builder()
         .max_per_source(PER_SOURCE, PrefixPolicy::DEFAULT)
+        // A 64 KiB answer and its head go out in one push.
+        .output_budget(OUTPUT_BUDGET)
         .build()
         .expect("limits");
     let p = proxy.clone();

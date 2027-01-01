@@ -20,6 +20,7 @@
 #               pick, and request and response rewrites
 #   lean        sum with no allocation per request (see src/sum.rs)
 #   *-chunked   the same proxies, with the origin's answer chunked
+#   *-16k, *-64k  nginx, own, sum, lean with a 16 KiB or 64 KiB answer (a file)
 # and after the rows: allocations per request (perf uprobes on libc's
 # malloc, calloc and realloc) and a profile by function of sum and lean.
 #
@@ -54,7 +55,10 @@ wait_port() { # port: true once something accepts on it, within 20 s
   return 1
 }
 
-mkdir -p /tmp/g11/origin /tmp/g11/proxy /tmp/g11/logs
+mkdir -p /tmp/g11/origin /tmp/g11/proxy /tmp/g11/logs /tmp/g11/www
+# The large answers the origin serves (origin.conf).
+head -c 16384 /dev/zero | tr '\0' 'a' > /tmp/g11/www/16k
+head -c 65536 /dev/zero | tr '\0' 'a' > /tmp/g11/www/64k
 nginx -p /tmp/g11/origin -e /tmp/g11/origin/error.log -c "$PWD/origin.conf" & ALL+=($!)
 wait_port 9000 || { echo "the origin did not start"; exit 2; }
 
@@ -87,8 +91,17 @@ PIDS[lean-chunked]="${PIDS[lean]}"
 URLPATH[nginx-chunked]=/chunked
 URLPATH[sum-chunked]=/chunked
 URLPATH[lean-chunked]=/chunked
+for size in 16k 64k; do
+  for t in nginx own sum lean; do
+    PORT[$t-$size]="${PORT[$t]}"
+    URLPATH[$t-$size]="/$size"
+  done
+  PIDS[own-$size]="${PIDS[own]}"
+  PIDS[sum-$size]="${PIDS[sum]}"
+  PIDS[lean-$size]="${PIDS[lean]}"
+done
 STARTED=(nginx own sum lean)
-LATER=(nginx-chunked sum-chunked lean-chunked)
+LATER=(nginx-chunked sum-chunked lean-chunked nginx-16k own-16k sum-16k lean-16k nginx-64k own-64k sum-64k lean-64k)
 else
 "$BIN" proxy 127.0.0.1:8090 127.0.0.1:9000 4 cross > /tmp/g11/logs/cross.0 2>&1 & PIDS[cross]=$!
 ALL+=("${PIDS[cross]}")
@@ -120,6 +133,8 @@ done
 sleep 1
 PIDS[nginx]="$NGINX $(pgrep -P "$NGINX" | tr '\n' ' ')"
 PIDS[nginx-chunked]="${PIDS[nginx]}"
+PIDS[nginx-16k]="${PIDS[nginx]}"
+PIDS[nginx-64k]="${PIDS[nginx]}"
 if [ "$SET" = sum ]; then
   echo "The origin's two answers, through nginx:"
   for p in / /chunked; do
@@ -218,7 +233,7 @@ for r in $(seq 1 "$REPEATS"); do
       fi
       pct="-"
       ref=nginx
-      case "$t" in *-chunked) ref=nginx-chunked ;; esac
+      case "$t" in *-chunked) ref=nginx-chunked ;; *-16k) ref=nginx-16k ;; *-64k) ref=nginx-64k ;; esac
       if [ -n "${RPS[$ref]:-}" ] && [ "$t" != "$ref" ]; then
         pct=$(awk -v x="${rps:-0}" -v n="${RPS[$ref]}" 'BEGIN {if (n > 0) printf "%.0f%%", 100 * x / n}')
       fi
@@ -233,7 +248,7 @@ echo
 echo "## System calls by name (strace -c, 64 connections, 5 s; strace slows the target, so read these per request, not as speed)"
 for t in "${TARGETS[@]}"; do
   [ "$t" = direct ] && continue
-  case "$t" in *-chunked) continue ;; esac
+  case "$t" in *-chunked | *-16k | *-64k) continue ;; esac
   # shellcheck disable=SC2086
   pids=(${PIDS[$t]})
   args=()
