@@ -154,8 +154,16 @@ fn close_trace() {
     // Per connection: each event's first time, and the extra of event 3.
     let mut by: HashMap<u64, HashMap<u8, (u64, u64)>> = HashMap::new();
     let mut wakes: Vec<(u64, u64)> = Vec::new();
+    let mut costs: HashMap<u8, (u64, u64, u64)> = HashMap::new();
     let mut waits: Vec<(u64, u64)> = Vec::new();
     for &(id, ev, t, extra) in &lines {
+        if id == u64::MAX - 1 {
+            let e = costs.entry(ev).or_insert((0u64, 0u64, 0u64));
+            e.0 += 1;
+            e.1 += extra;
+            e.2 = e.2.max(extra);
+            continue;
+        }
         if id == u64::MAX {
             if ev == 11 {
                 wakes.push((t, extra));
@@ -267,6 +275,25 @@ fn close_trace() {
     let mut outs: Vec<_> = recv_out.into_iter().collect();
     outs.sort();
     println!("at shutdown (linger<<8 | recv kind | sending<<16): {outs:?}");
+    let names: &[(u8, &str)] = &[
+        (60, "turn: take_inbox"), (61, "turn: poll_listeners"), (62, "turn: commands, kills, posts"),
+        (63, "turn: timers, starved"), (64, "turn: completions from the wait"), (65, "turn: local rounds"),
+        (40, "completion: receive"), (41, "completion: send"), (42, "completion: connect"),
+        (43, "completion: accept op"), (44, "completion: other"), (45, "completion: on a listener"),
+        (50, "accept: worker_accept"), (51, "accept: take_inbox after it"), (52, "start one connection"),
+    ];
+    let awake: u64 = wakes.iter().zip(waits.iter().skip(1)).map(|(k, w)| w.0.saturating_sub(k.0)).sum();
+    println!("worker awake {:.1} ms in all (from a wake to the next wait)", awake as f64 / 1e6);
+    for &(ev, n) in names {
+        if let Some(&(count, total, max)) = costs.get(&ev) {
+            println!(
+                "{n:36} count {count:>7}  total {:>9.1} ms  mean {:>8.2} us  max {:>9.1} us",
+                total as f64 / 1e6,
+                total as f64 / 1e3 / count.max(1) as f64,
+                max as f64 / 1e3
+            );
+        }
+    }
     let timeouts: Vec<f64> = waits.iter().filter(|w| w.1 != u64::MAX).map(|w| w.1 as f64).collect();
     stats("wait timeouts asked (not us: us units)", timeouts);
     assert!(failed.is_empty());

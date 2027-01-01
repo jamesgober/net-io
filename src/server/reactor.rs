@@ -382,13 +382,21 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             // Cleared before the inbox and the queue are read: anything this thread
             // hands its worker from here on is seen by `wait_timeout`.
             crate::completer::clear_local_work();
+            let tt = std::time::Instant::now();
             self.take_inbox();
+            crate::closetrace::mark(u64::MAX - 1, 60, tt.elapsed().as_nanos() as u64);
+            let tt = std::time::Instant::now();
             self.poll_listeners();
+            crate::closetrace::mark(u64::MAX - 1, 61, tt.elapsed().as_nanos() as u64);
+            let tt = std::time::Instant::now();
             self.run_commands();
             self.take_kills();
             self.take_posted();
+            crate::closetrace::mark(u64::MAX - 1, 62, tt.elapsed().as_nanos() as u64);
+            let tt = std::time::Instant::now();
             self.fire_timers();
             self.resume_starved();
+            crate::closetrace::mark(u64::MAX - 1, 63, tt.elapsed().as_nanos() as u64);
             if self.shared.is_stopping() {
                 self.close_all(CloseReason::Shutdown);
                 if self.open == 0 && self.engine.inbox_empty(self.idx) {
@@ -407,9 +415,12 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
             begin_turn();
             self.bulk_sent = 0;
             self.resume_yielded();
+            let tt = std::time::Instant::now();
             for c in done.drain() {
                 self.on_completion(c);
             }
+            crate::closetrace::mark(u64::MAX - 1, 64, tt.elapsed().as_nanos() as u64);
+            let tt = std::time::Instant::now();
             // What those finished at once needs no trip through the OS or the checks
             // above; bounded, so a chatty connection cannot hold them off.
             let mut rounds = 0;
@@ -422,6 +433,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
                 }
                 rounds += 1;
             }
+            crate::closetrace::mark(u64::MAX - 1, 65, tt.elapsed().as_nanos() as u64);
             if rounds == LOCAL_ROUNDS {
                 // The rounds ran out with work still local: look at the OS next, so
                 // the bound is these rounds, not these rounds times the driver's own.
@@ -704,9 +716,13 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
         if !matches!(l.state, Accepting::Armed | Accepting::Kicked) {
             return;
         }
+        let tt = std::time::Instant::now();
         let next = engine.worker_accept(&l.conf, &l.runtime, idx, &mut l.st);
+        crate::closetrace::mark(u64::MAX - 1, 50, tt.elapsed().as_nanos() as u64);
+        let tt = std::time::Instant::now();
         // What the batch admitted starts now, in this turn.
         self.take_inbox();
+        crate::closetrace::mark(u64::MAX - 1, 51, tt.elapsed().as_nanos() as u64);
         match next {
             WorkerAccept::Armed => {
                 let token = self.listeners[i].token;
@@ -736,6 +752,12 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     }
 
     fn start(&mut self, job: Job<G::Ticket>) {
+        let tt = std::time::Instant::now();
+        self.start_inner(job);
+        crate::closetrace::mark(u64::MAX - 1, 52, tt.elapsed().as_nanos() as u64);
+    }
+
+    fn start_inner(&mut self, job: Job<G::Ticket>) {
         let (stream, mut info, ticket, listener, source, dial) = job.into_parts();
         let plan = dial.as_ref().map(|d| (d.addr, d.timeout, d.idle));
         let shared = self.shared;
@@ -2102,6 +2124,20 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     // ---- completions ------------------------------------------------------------
 
     fn on_completion(&mut self, done: Completion) {
+        let tt = std::time::Instant::now();
+        let code = match done.kind {
+            OperationKind::Receive => 40u8,
+            OperationKind::Send | OperationKind::SendFile => 41,
+            OperationKind::Connect => 42,
+            OperationKind::Accept => 43,
+            _ => 44,
+        };
+        let listener = self.listeners.iter().any(|l| l.token == done.token);
+        self.on_completion_inner(done);
+        crate::closetrace::mark(u64::MAX - 1, if listener { 45 } else { code }, tt.elapsed().as_nanos() as u64);
+    }
+
+    fn on_completion_inner(&mut self, done: Completion) {
         let index = (done.token.0 & 0xFFFF_FFFF) as u32;
         if let Some(Some(c)) = self.slots.get(index as usize).map(|s| s.conn.as_ref()) {
             if c.wait == Wait::FlushClose && matches!(done.kind, OperationKind::Send | OperationKind::SendFile) {

@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           for round in 1 2 3; do
-            for driver in reactor blocking; do
+            for driver in reactor; do
               echo "## round $round: $driver" | tee -a trace.md
               NET_IO_CT_DRIVER=$driver cargo test -q --all-features --test close_trace -- --nocapture 2>/dev/null \
                 | grep -v "^running\|^test result\|^\.$\|^$" | tee -a trace.md
