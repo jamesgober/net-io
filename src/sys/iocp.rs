@@ -375,6 +375,31 @@ fn ifs_providers() -> bool {
     }
 }
 
+/// The limit a port puts on threads running at once: none that can be reached.
+///
+/// Windows counts a thread as running on the port it last took a packet from
+/// until that thread blocks, whatever it computes meanwhile, and at the limit
+/// keeps the port's packets from every other waiting thread. A worker waits on
+/// its own port alone, but a driver is `Send`: one moved to another thread
+/// while the thread that last waited on it goes on computing would have its
+/// packets held back for as long as that thread runs (seen for over a second
+/// with a limit of 1). Zero means as many as processors, which is 1 on a
+/// machine with one. With one waiter per port a high limit costs nothing.
+const NO_THREAD_LIMIT: u32 = i32::MAX as u32;
+
+/// A new completion port with no file associated.
+fn new_port() -> io::Result<OwnedHandle> {
+    // SAFETY: an invalid file handle and a null port create a new port.
+    let raw = unsafe {
+        CreateIoCompletionPort(-1isize as Handle, std::ptr::null_mut(), 0, NO_THREAD_LIMIT)
+    };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just returned, is open, and has no other owner.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
 impl Port {
     pub(crate) fn new() -> io::Result<Port> {
         Port::with_skip(ifs_providers())
@@ -382,13 +407,7 @@ impl Port {
 
     /// `skip`: whether sockets use `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`.
     pub(crate) fn with_skip(skip: bool) -> io::Result<Port> {
-        // SAFETY: an invalid file handle and a null port create a new port.
-        let raw = unsafe { CreateIoCompletionPort(-1isize as Handle, std::ptr::null_mut(), 0, 1) };
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` was just returned, is open, and has no other owner.
-        let port = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let port = Arc::new(new_port()?);
         Ok(Port {
             wake: Arc::new(PollWaker {
                 port: port.clone(),
@@ -972,6 +991,64 @@ mod tests {
     use std::mem::{align_of, offset_of};
     use windows_sys::Win32::Networking::WinSock as ws;
     use windows_sys::Win32::System::IO as wio;
+
+    /// A thread that takes a packet from a port and goes on computing without
+    /// blocking does not keep the port's next packet from another thread
+    /// (`NO_THREAD_LIMIT`). It runs until the other thread has it, ten seconds
+    /// at most.
+    #[test]
+    fn test_a_running_thread_holds_no_packet_back() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let port = new_port().expect("port");
+        // The handle as a number, so both threads can use it; `port` outlives them.
+        let raw = port.as_raw_handle() as usize;
+        let post = || {
+            // SAFETY: `raw` is an open port; a packet with no overlapped is allowed.
+            let ok =
+                unsafe { PostQueuedCompletionStatus(raw as Handle, 0, 7, std::ptr::null_mut()) };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        };
+        let take = || {
+            let mut entry = OverlappedEntry::default();
+            let mut removed = 0u32;
+            // SAFETY: `raw` is an open port; `entry` and `removed` outlive the call.
+            let ok = unsafe {
+                GetQueuedCompletionStatusEx(
+                    raw as Handle,
+                    &raw mut entry,
+                    1,
+                    &raw mut removed,
+                    20_000,
+                    0,
+                )
+            };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            removed
+        };
+        let (ran, got) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| {
+                post();
+                assert_eq!(take(), 1);
+                ran.store(true, SeqCst);
+                let from = std::time::Instant::now();
+                while !got.load(SeqCst) && from.elapsed().as_secs() < 10 {
+                    std::hint::spin_loop();
+                }
+                got.load(SeqCst)
+            });
+            while !ran.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            post();
+            assert_eq!(take(), 1);
+            got.store(true, SeqCst);
+            assert!(
+                runs.join().expect("thread"),
+                "held back until the thread ended"
+            );
+        });
+    }
 
     /// `TransmitFile` sends all it was asked for or fails: asking past the end of
     /// the file is `WSAEINVAL`, never a short count, so a success reports the
