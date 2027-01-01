@@ -13,15 +13,15 @@
 mod common;
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{addr, client};
 use net_io::{
-    AllowAll, CloseReason, ConnectionInfo, DriverKind, Input, Limits, LimitsBuilder, ListenerSpec,
-    MinRate, PrefixPolicy, Server, ServerBuilder, Session, SessionContext, Step,
+    AdoptSpec, AllowAll, CloseReason, ConnectionInfo, DriverKind, Input, Limits, LimitsBuilder,
+    ListenerSpec, MinRate, PrefixPolicy, Server, ServerBuilder, Session, SessionContext, Step,
 };
 
 /// How long the worker stalls: well past every limit below.
@@ -95,7 +95,7 @@ fn server(limits: Limits) -> Server {
 /// `server`, noting each close reason in `closed`.
 fn noting(limits: Limits, closed: Arc<Mutex<Vec<CloseReason>>>) -> Server {
     let server = ServerBuilder::new()
-        .listener(ListenerSpec::tcp("127.0.0.1:0"))
+        .listener(ListenerSpec::tcp("127.0.0.1:0").name("main"))
         .driver(DriverKind::Reactor)
         .workers(1)
         .limits(limits)
@@ -242,6 +242,28 @@ fn test_a_connection_accepted_during_a_stall_is_served() {
     std::thread::sleep(Duration::from_millis(100));
     late.write_all(b"ping\n").unwrap();
     let r = answer(&mut late, b"ping\n");
+    stalled.join().unwrap();
+    r.unwrap();
+}
+
+#[test]
+fn test_a_connection_adopted_during_a_stall_is_served() {
+    // The adopt lies in the worker's inbox through the stall, its request with it.
+    let server = server(
+        limits()
+            .idle_timeout(Duration::from_millis(400))
+            .handshake_timeout(Duration::from_millis(400))
+            .build()
+            .unwrap(),
+    );
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialed = net_io::connect(upstream.local_addr().unwrap()).unwrap();
+    let (mut far, _) = upstream.accept().unwrap();
+    let stalled = stall_the_worker(&server);
+    server.adopt(dialed, AdoptSpec::new("main")).unwrap();
+    far.write_all(b"ping\n").unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let r = answer(&mut far, b"ping\n");
     stalled.join().unwrap();
     r.unwrap();
 }
