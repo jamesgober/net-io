@@ -35,7 +35,7 @@ const BIG: usize = 32 << 20;
 #[derive(Default)]
 struct Lines {
     left: usize,
-    closed: Option<Arc<Mutex<Vec<CloseReason>>>>,
+    closed: Option<Closes>,
 }
 
 impl Lines {
@@ -81,9 +81,12 @@ impl Session for Lines {
         Step::Read
     }
 
-    fn on_close(&mut self, _info: &ConnectionInfo, reason: CloseReason) {
+    fn on_close(&mut self, info: &ConnectionInfo, reason: CloseReason) {
         if let Some(closed) = &self.closed {
-            closed.lock().unwrap().push(reason);
+            closed
+                .lock()
+                .unwrap()
+                .push((info.peer.socket_addr(), reason));
         }
     }
 }
@@ -92,8 +95,11 @@ fn server(limits: Limits) -> Server {
     noting(limits, Arc::new(Mutex::new(Vec::new())))
 }
 
-/// `server`, noting each close reason in `closed`.
-fn noting(limits: Limits, closed: Arc<Mutex<Vec<CloseReason>>>) -> Server {
+/// Each closed connection's peer address and reason.
+type Closes = Arc<Mutex<Vec<(Option<std::net::SocketAddr>, CloseReason)>>>;
+
+/// `server`, noting each close in `closed`.
+fn noting(limits: Limits, closed: Closes) -> Server {
     let server = ServerBuilder::new()
         .listener(ListenerSpec::tcp("127.0.0.1:0").name("main"))
         .driver(DriverKind::Reactor)
@@ -197,7 +203,7 @@ fn test_a_request_and_fin_sent_during_a_stall_are_answered_and_closed_cleanly() 
 
 #[test]
 fn test_a_fin_alone_sent_during_a_stall_is_the_peer_closing_not_idle() {
-    let closed = Arc::new(Mutex::new(Vec::new()));
+    let closed: Closes = Arc::new(Mutex::new(Vec::new()));
     let server = noting(
         limits()
             .idle_timeout(Duration::from_millis(400))
@@ -206,6 +212,7 @@ fn test_a_fin_alone_sent_during_a_stall_is_the_peer_closing_not_idle() {
         closed.clone(),
     );
     let mut waiting = client(addr(&server));
+    let me = waiting.local_addr().ok();
     waiting.write_all(b"ping\n").unwrap();
     answer(&mut waiting, b"ping\n").unwrap();
     let stalled = stall_the_worker(&server);
@@ -215,15 +222,25 @@ fn test_a_fin_alone_sent_during_a_stall_is_the_peer_closing_not_idle() {
     let r = waiting.read_to_end(&mut rest);
     stalled.join().unwrap();
     r.unwrap();
+    let mine = || {
+        closed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(peer, _)| *peer == me)
+            .map(|(_, reason)| *reason)
+    };
     let began = Instant::now();
-    while closed.lock().unwrap().len() < 2 && began.elapsed() < Duration::from_secs(10) {
+    while mine().is_none() && began.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let closed = closed.lock().unwrap().clone();
-    // The stall's own connection and this one, both closed by their peers.
+    // Only this connection: the stall's own one closes when its client thread gets
+    // to it, which on a loaded machine may be after its idle timeout.
+    let got = mine();
     assert!(
-        closed.iter().all(|r| matches!(r, CloseReason::PeerClosed)),
-        "{closed:?}"
+        matches!(got, Some(CloseReason::PeerClosed)),
+        "{got:?} of {:?}",
+        closed.lock().unwrap()
     );
 }
 

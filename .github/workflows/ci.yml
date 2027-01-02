@@ -141,7 +141,7 @@ jobs:
         shell: bash
         run: |
           ulimit -n 30000 || true
-          cargo test --release --all-features --test stalled -- --nocapture
+          cargo test --release --all-features --test stalled -- --nocapture --test-threads=1
         env:
           NET_IO_STALL_CONNECTIONS: "1000"
 
