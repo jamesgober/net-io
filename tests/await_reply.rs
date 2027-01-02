@@ -38,6 +38,8 @@ struct Plan {
 #[derive(Default)]
 struct Log {
     opened: Option<Instant>,
+    /// When the first reply byte arrived.
+    first: Option<Instant>,
     got: Vec<u8>,
     answered: bool,
     timeouts: Vec<TimeoutKind>,
@@ -95,6 +97,7 @@ impl Session for Asker {
 
     fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
         let mut log = self.log.lock().unwrap();
+        log.first.get_or_insert_with(Instant::now);
         log.got.extend_from_slice(input.bytes());
         let n = input.bytes().len();
         input.consume(n);
@@ -607,4 +610,134 @@ fn test_a_dialed_upstream_waits_for_its_reply() {
     let (reason, _) = closed(&log);
     let l = log.lock().unwrap();
     assert!(l.answered, "{reason:?} {:?}", l.timeouts);
+}
+
+// ---- 6. a reply that began, with no phase set ------------------------------------------
+//
+// The request goes out in `on_open` and the session never sets a phase: once the
+// reply began, net-io must not take consumed input after that request for a finished
+// exchange. Accepted connections on every driver, and a dialed one on the reactor.
+
+/// Each case: the driver, and whether the far end is a dialed upstream.
+fn cases() -> Vec<(DriverKind, bool)> {
+    let mut v: Vec<(DriverKind, bool)> = DRIVERS.iter().map(|&d| (d, false)).collect();
+    if cfg!(feature = "reactor") {
+        v.push((DriverKind::Reactor, true));
+    }
+    v
+}
+
+/// The far end, once it has read the request: a client of `server`, or the upstream
+/// a session on `server` dialed.
+fn far_end(server: &Server, dialed: bool, plan: Plan, log: &Shared) -> TcpStream {
+    if !dialed {
+        return asked(server);
+    }
+    #[cfg(feature = "reactor")]
+    {
+        let up = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let at = up.local_addr().expect("addr");
+        server
+            .handle()
+            .dial(
+                net_io::DialSpec::tcp(at),
+                Asker {
+                    plan,
+                    left: 0,
+                    log: log.clone(),
+                },
+            )
+            .expect("dial");
+        let (mut far, _) = up.accept().expect("accept");
+        common::read_timeout(&far, Duration::from_secs(10));
+        let mut req = [0u8; 4];
+        far.read_exact(&mut req).expect("request");
+        assert_eq!(&req, b"req\n");
+        far
+    }
+    #[cfg(not(feature = "reactor"))]
+    {
+        let _ = (plan, log);
+        unreachable!("dials need the reactor")
+    }
+}
+
+#[test]
+fn test_a_reply_that_began_runs_under_the_read_timeout_not_the_idle_timeout() {
+    for (driver, dialed) in cases() {
+        let log = Shared::default();
+        // A short idle timeout: a connection taken for idle would end at 100 ms.
+        let l = limits()
+            .idle_timeout(Duration::from_millis(100))
+            .read_timeout(Duration::from_secs(30))
+            .max_dialed(4)
+            .build()
+            .unwrap();
+        let plan = Plan {
+            within: Duration::from_secs(10),
+            read_timeout: Some(Duration::from_millis(500)),
+            ..Plan::default()
+        };
+        // Dialed: the listener's one client never connects; the dial is the case.
+        let server = server(driver, l, plan, &log);
+        let mut far = far_end(&server, dialed, plan, &log);
+        std::thread::sleep(Duration::from_millis(100));
+        far.write_all(b"par").unwrap();
+        drain_to_end(&mut far);
+        let (reason, _) = closed(&log);
+        let l = log.lock().unwrap();
+        let (_, at) = l.closed.unwrap();
+        let after = at.duration_since(l.first.expect("the first bytes"));
+        let case = (driver, dialed);
+        assert_eq!(reason, CloseReason::ReadTimeout, "{case:?}");
+        assert_eq!(l.got, b"par", "{case:?}");
+        // The connection's own read timeout (500 ms), not the idle timeout (100 ms).
+        assert!(after >= Duration::from_millis(400), "{case:?}: {after:?}");
+        assert!(after < Duration::from_secs(5), "{case:?}: {after:?}");
+    }
+}
+
+#[test]
+fn test_a_drain_in_the_middle_of_a_reply_lets_it_arrive_whole() {
+    for (driver, dialed) in cases() {
+        let log = Shared::default();
+        let l = limits()
+            .idle_timeout(Duration::from_millis(100))
+            .max_dialed(4)
+            .build()
+            .unwrap();
+        let plan = Plan {
+            within: Duration::from_secs(10),
+            read_timeout: Some(Duration::from_secs(10)),
+            ..Plan::default()
+        };
+        let server = server(driver, l, plan, &log);
+        let mut far = far_end(&server, dialed, plan, &log);
+        far.write_all(b"o").unwrap();
+        // The first byte is in before the drain begins.
+        assert!(
+            common::eventually(Duration::from_secs(5), || log
+                .lock()
+                .unwrap()
+                .first
+                .is_some()),
+            "{driver:?} {dialed}: the first byte never arrived"
+        );
+        let drainer = std::thread::spawn(move || {
+            let r = server.drain(Instant::now() + Duration::from_secs(10));
+            drop(server);
+            r
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        far.write_all(b"k\n").unwrap();
+        let _ = drainer.join().expect("drain");
+        let l = log.lock().unwrap();
+        let case = (driver, dialed);
+        assert!(
+            l.answered,
+            "{case:?}: {:?} {:?} {:?}",
+            l.got, l.closed, l.timeouts
+        );
+        assert_eq!(l.got, b"ok\n", "{case:?}");
+    }
 }

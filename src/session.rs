@@ -1001,6 +1001,10 @@ impl SessionContext<'_> {
     /// - A FIN or a reset during the wait reaches the session at once, as while
     ///   receiving.
     /// - `set_phase`, or a timeout the session survives, ends the wait.
+    /// - A session that sends more after the reply has begun (a body still being
+    ///   uploaded) sets the phase itself: while net-io chooses it, output followed
+    ///   by all input consumed counts as a finished exchange, and the connection
+    ///   goes back to `Idle`.
     ///
     /// Values below the timer tick are raised to one tick.
     ///
