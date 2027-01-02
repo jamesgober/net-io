@@ -478,15 +478,27 @@ fn test_the_reply_limit_counts_from_the_call_not_from_the_last_byte_sent() {
         let mut s = asked(&server);
         // The output takes longer than `within` to go out: the client reads it late.
         std::thread::sleep(Duration::from_millis(2_500));
+        // The flush is over once the last bytes are in the server's send buffer,
+        // not once they are read: where loopback buffers hold megabytes (FreeBSD),
+        // the reply timeout's reset may discard the tail before the client reads it.
         let mut buf = vec![0u8; 1 << 20];
         let mut left = BIG;
+        let mut reset = false;
         while left > 0 {
-            let n = s.read(&mut buf[..left.min(1 << 20)]).expect("the body");
-            assert!(n > 0, "{driver:?}: closed with {left} bytes left");
-            left -= n;
+            match s.read(&mut buf[..left.min(1 << 20)]) {
+                Ok(0) => panic!("{driver:?}: closed gracefully with {left} bytes left"),
+                Ok(n) => left -= n,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                    reset = true;
+                    break;
+                }
+                Err(e) => panic!("{driver:?}: the body: {e:?}"),
+            }
         }
         let read = Instant::now();
-        drain_to_end(&mut s);
+        if !reset {
+            drain_to_end(&mut s);
+        }
         let (reason, _) = closed(&log);
         let at = log.lock().unwrap().closed.map(|(_, at)| at).unwrap();
         assert_eq!(reason, CloseReason::ReplyTimeout, "{driver:?}");
