@@ -206,6 +206,17 @@ impl Drop for SoftPermit {
     }
 }
 
+/// A connection's own idle, read and write timeouts (`SessionContext::set_*_timeout`)
+/// and its reply wait (`SessionContext::await_reply`, D-261).
+struct Timing {
+    idle: Duration,
+    read: Duration,
+    write: Duration,
+    /// When the wait for a reply ends. No idle or read timeout and no inbound rate
+    /// meanwhile; the exchange deadline still runs. The first byte ends the wait.
+    reply: Option<Instant>,
+}
+
 pub(crate) struct Link {
     /// First, so that it drops before `stream`: a link dropped without a close
     /// (unwinding) ends its kill slot before its descriptor closes.
@@ -258,8 +269,10 @@ pub(crate) struct Link {
     /// The soft close (after a denial, or `close_after_flush`), once there is one.
     /// Boxed: one pointer on every connection, the rest only where it happens.
     soft: Option<Box<SoftClose>>,
-    /// The idle timeout in force: the limits' value, or this connection's override.
-    idle_timeout: Duration,
+    /// This connection's own timeouts and its reply wait, once its session set
+    /// one; until then the limits' values. Boxed: one pointer on every
+    /// connection, the rest only where a session asks (D-261).
+    timing: Option<Box<Timing>>,
     /// While a PROXY (or TLS) handshake runs: its deadline replaces the phase's.
     handshake_deadline: Option<Instant>,
     /// What deadlines are multiplied by under pressure (1 otherwise).
@@ -410,7 +423,6 @@ impl Link {
         }
         let rate_in = Rate::new(&limits.min_rate, now);
         let rate_out = Rate::new(&limits.min_rate, now);
-        let idle_timeout = limits.idle_timeout;
         let mut link = Link {
             slot: SlotLease::new(slot, generation),
             stream,
@@ -440,7 +452,7 @@ impl Link {
             replied: false,
             soft: None,
             drains: if phase == Phase::Idle { AUTO_PHASE } else { 0 },
-            idle_timeout,
+            timing: None,
             handshake_deadline: None,
             deadline_scale: 1.0,
             rescales: false,
@@ -467,6 +479,12 @@ impl Link {
     /// The owner sets the phase; net-io stops choosing it.
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         self.drains &= !AUTO_PHASE;
+        if self.take_reply() && phase == Phase::Receiving {
+            // Ends the wait: the read timeout and the inbound rate run from now.
+            let now = self.now();
+            self.progress_at = now;
+            self.rate_in.activate(now);
+        }
         if phase == self.phase {
             return;
         }
@@ -488,7 +506,12 @@ impl Link {
     /// waits under the idle timeout and a drain can close it at once. Input left
     /// over (a pipelined request) keeps the read deadline and inbound rate.
     pub(crate) fn settle_phase(&mut self, done: bool) {
-        if done && self.drains & AUTO_PHASE != 0 && self.replied && self.phase == Phase::Receiving {
+        if done
+            && self.drains & AUTO_PHASE != 0
+            && self.replied
+            && self.phase == Phase::Receiving
+            && self.reply_deadline().is_none()
+        {
             let now = self.now();
             self.phase = Phase::Idle;
             self.progress_at = now;
@@ -516,10 +539,15 @@ impl Link {
     pub(crate) fn set_limits(&mut self, limits: Effective) {
         let now = self.now();
         let in_active = self.rate_in.is_active(&self.limits.min_rate);
-        self.idle_timeout = limits.idle_timeout;
+        // New limits replace the overrides; a reply wait goes on.
+        let reply = self.reply_deadline();
+        self.timing = None;
         self.rate_in = Rate::new(&limits.min_rate, now);
         self.rate_out = Rate::new(&limits.min_rate, now);
         self.limits = Arc::new(limits);
+        if reply.is_some() {
+            self.timing_mut().reply = reply;
+        }
         if in_active {
             self.rate_in.activate(now);
         }
@@ -674,11 +702,7 @@ impl Link {
                     buf[..n].copy_from_slice(&have[..n]);
                     t.plain_at += n;
                     let now = self.now();
-                    self.progress_at = now;
-                    if self.phase == Phase::Idle {
-                        self.phase = Phase::Receiving;
-                        self.rate_in.activate(now);
-                    }
+                    self.heard(now, true);
                     return Ok(Got::Data(n));
                 }
                 Pump::Handshaken => {}
@@ -1031,7 +1055,7 @@ impl Link {
     fn idle_slice(&self) -> Option<Duration> {
         let p = self.limits.pressure.filter(|_| self.rescales)?;
         (self.phase == Phase::Idle && self.handshake_deadline.is_none())
-            .then(|| scale(self.idle_timeout, p.factor))
+            .then(|| scale(self.idle_timeout(), p.factor))
     }
 
     /// This connection's idle timeout from its next idle wait on (`None`: the
@@ -1044,9 +1068,112 @@ impl Link {
     }
 
     pub(crate) fn set_idle_timeout(&mut self, timeout: Option<Duration>) {
-        self.idle_timeout = timeout.map_or(self.limits.idle_timeout, |t| {
-            crate::time::bounded(t).max(self.limits.tick)
-        });
+        let t = self.own_timeout(timeout, self.limits.idle_timeout);
+        if timeout.is_some() || self.timing.is_some() {
+            self.timing_mut().idle = t;
+        }
+    }
+
+    /// `timeout` at least one tick, or `limit` for `None`.
+    fn own_timeout(&self, timeout: Option<Duration>, limit: Duration) -> Duration {
+        timeout.map_or(limit, |t| crate::time::bounded(t).max(self.limits.tick))
+    }
+
+    /// This connection's own timeouts, made from the limits on first use.
+    fn timing_mut(&mut self) -> &mut Timing {
+        let l = &self.limits;
+        let (idle, read, write) = (l.idle_timeout, l.read_timeout, l.write_timeout);
+        self.timing.get_or_insert_with(|| {
+            Box::new(Timing {
+                idle,
+                read,
+                write,
+                reply: None,
+            })
+        })
+    }
+
+    /// The idle timeout in force: the limits' value, or this connection's own.
+    #[inline]
+    fn idle_timeout(&self) -> Duration {
+        self.timing
+            .as_ref()
+            .map_or(self.limits.idle_timeout, |t| t.idle)
+    }
+
+    /// The read timeout in force.
+    #[inline]
+    fn read_timeout(&self) -> Duration {
+        self.timing
+            .as_ref()
+            .map_or(self.limits.read_timeout, |t| t.read)
+    }
+
+    /// The write timeout in force.
+    #[inline]
+    fn write_timeout(&self) -> Duration {
+        self.timing
+            .as_ref()
+            .map_or(self.limits.write_timeout, |t| t.write)
+    }
+
+    /// While waiting for a reply to begin: when the wait ends.
+    #[inline]
+    fn reply_deadline(&self) -> Option<Instant> {
+        self.timing.as_ref().and_then(|t| t.reply)
+    }
+
+    /// Ends a reply wait; whether there was one.
+    #[inline]
+    fn take_reply(&mut self) -> bool {
+        self.timing
+            .as_mut()
+            .is_some_and(|t| t.reply.take().is_some())
+    }
+
+    /// This connection's read timeout from now on (`None`: the limits' value
+    /// again). At least one tick.
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        let t = self.own_timeout(timeout, self.limits.read_timeout);
+        if timeout.is_some() || self.timing.is_some() {
+            self.timing_mut().read = t;
+        }
+    }
+
+    /// This connection's write timeout from now on (`None`: the limits' value
+    /// again). At least one tick.
+    pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        let t = self.own_timeout(timeout, self.limits.write_timeout);
+        if timeout.is_some() || self.timing.is_some() {
+            self.timing_mut().write = t;
+        }
+    }
+
+    /// Waits for the peer's reply to begin under `within` alone (D-261): no idle or
+    /// read timeout and no inbound rate until the first byte, which ends the wait;
+    /// the exchange deadline keeps running. Called again, a new wait starts from
+    /// now, in any phase. At least one tick.
+    pub(crate) fn await_reply(&mut self, within: Duration) {
+        let now = self.now();
+        let within = crate::time::bounded(within).max(self.limits.tick);
+        self.timing_mut().reply = Some(now + within);
+        self.phase = Phase::Receiving;
+        self.rate_in.deactivate();
+    }
+
+    /// Input arrived: the clock restarts and an idle connection starts an exchange.
+    /// `plain`: the session's own bytes, not TLS records. Those end a reply wait,
+    /// and the inbound rate runs from them (its grace included); ciphertext does
+    /// not, since a TLS server may send records (session tickets) before its reply.
+    fn heard(&mut self, now: Instant, plain: bool) {
+        self.progress_at = now;
+        if self.phase == Phase::Idle {
+            self.phase = Phase::Receiving;
+            self.rate_in.activate(now);
+        }
+        if plain && self.take_reply() {
+            self.rate_in.activate(now);
+        }
     }
 
     pub(crate) fn killed(&self) -> Option<KillReason> {
@@ -1241,6 +1368,11 @@ impl Link {
     }
 
     fn timed_out(&mut self, kind: TimeoutKind) -> NetError {
+        if matches!(kind, TimeoutKind::Reply | TimeoutKind::Exchange) {
+            // The wait is over: a session that survives the timeout reads under the
+            // read timeout, or waits again with `await_reply`.
+            self.take_reply();
+        }
         self.fail(CloseReason::for_timeout(kind), NetError::TimedOut { kind })
     }
 
@@ -1306,11 +1438,7 @@ impl Link {
         let n = self.read_pending(buf);
         if n > 0 {
             let now = self.now();
-            self.progress_at = now;
-            if self.phase == Phase::Idle {
-                self.phase = Phase::Receiving;
-                self.rate_in.activate(now);
-            }
+            self.heard(now, self.tls.is_none());
             return Ok(Got::Data(n));
         }
         loop {
@@ -1543,12 +1671,8 @@ impl Link {
             Ok(n) => {
                 let now = self.now();
                 self.bytes_in += n as u64;
-                self.progress_at = now;
                 self.likely_more = n == len;
-                if self.phase == Phase::Idle {
-                    self.phase = Phase::Receiving;
-                    self.rate_in.activate(now);
-                }
+                self.heard(now, self.tls.is_none());
                 self.rate_in.record(now, n);
                 Some(Ok(Got::Data(n)))
             }
@@ -1649,7 +1773,7 @@ impl Link {
         loop {
             self.check_sendable()?;
             let now = self.now();
-            let deadline = self.progress_at + self.limits.write_timeout;
+            let deadline = self.progress_at + self.write_timeout();
             if now >= deadline {
                 // Room the peer made while this thread was away is progress the
                 // deadline did not see (D-260). The handshake and exchange deadlines
@@ -2344,11 +2468,7 @@ impl Link {
     pub(crate) fn note_received(&mut self, n: usize) -> Result<(), NetError> {
         let now = self.now();
         self.bytes_in += n as u64;
-        self.progress_at = now;
-        if self.phase == Phase::Idle {
-            self.phase = Phase::Receiving;
-            self.rate_in.activate(now);
-        }
+        self.heard(now, true);
         self.rate_in.record(now, n);
         self.check_rate_in(now)
     }
@@ -2359,14 +2479,10 @@ impl Link {
     pub(crate) fn note_cipher(&mut self, n: usize) -> Result<(), NetError> {
         let now = self.now();
         self.bytes_in += n as u64;
-        self.progress_at = now;
         // As on the pool: any ciphertext starts an exchange, so records that carry no
         // plaintext fall under the read deadline and the inbound rate instead of
         // moving the idle deadline for ever.
-        if self.phase == Phase::Idle {
-            self.phase = Phase::Receiving;
-            self.rate_in.activate(now);
-        }
+        self.heard(now, false);
         self.rate_in.record(now, n);
         self.check_rate_in(now)
     }
@@ -2428,16 +2544,21 @@ impl Link {
 
     /// The deadline that applies to a wait for input, and its kind.
     fn read_deadline(&self) -> (Instant, TimeoutKind) {
+        if let (None, Some(reply)) = (self.handshake_deadline, self.reply_deadline()) {
+            // Waiting for a reply: its limit, or the exchange deadline if that comes
+            // first (D-261).
+            return match self.exchange_deadline {
+                Some(x) if x <= reply => (x, TimeoutKind::Exchange),
+                _ => (reply, TimeoutKind::Reply),
+            };
+        }
         match (self.handshake_deadline, self.phase) {
             (Some(d), _) => (d, TimeoutKind::Handshake),
             (None, Phase::Idle) => (
-                self.progress_at + self.scaled(self.idle_timeout),
+                self.progress_at + self.scaled(self.idle_timeout()),
                 TimeoutKind::Idle,
             ),
-            (None, _) => (
-                self.progress_at + self.limits.read_timeout,
-                TimeoutKind::Read,
-            ),
+            (None, _) => (self.progress_at + self.read_timeout(), TimeoutKind::Read),
         }
     }
 
@@ -2493,7 +2614,7 @@ impl Link {
         {
             return false;
         }
-        now >= self.progress_at + self.limits.write_timeout
+        now >= self.progress_at + self.write_timeout()
             || self.rate_out.too_slow(&self.limits.min_rate, now)
     }
 
@@ -2526,7 +2647,7 @@ impl Link {
     /// When a wait for room to write must look at the clock again.
     #[cfg(feature = "reactor")]
     pub(crate) fn write_timer(&self, now: Instant) -> Instant {
-        let mut until = self.progress_at + self.limits.write_timeout;
+        let mut until = self.progress_at + self.write_timeout();
         if let Some(d) = self.exchange_deadline {
             until = until.min(d);
         }
@@ -2543,7 +2664,7 @@ impl Link {
     #[cfg(feature = "reactor")]
     pub(crate) fn write_check(&mut self, now: Instant) -> Result<(), NetError> {
         self.check_sendable()?;
-        if now >= self.progress_at + self.limits.write_timeout {
+        if now >= self.progress_at + self.write_timeout() {
             return Err(self.timed_out(TimeoutKind::Write));
         }
         if self.exchange_deadline.is_some_and(|d| now >= d) {
@@ -2592,11 +2713,7 @@ impl Link {
         let n = self.read_pending(buf);
         if n > 0 {
             let now = self.now();
-            self.progress_at = now;
-            if self.phase == Phase::Idle {
-                self.phase = Phase::Receiving;
-                self.rate_in.activate(now);
-            }
+            self.heard(now, true);
         }
         n
     }
@@ -2702,11 +2819,7 @@ impl Link {
         buf[..n].copy_from_slice(&have[..n]);
         t.plain_at += n;
         let now = self.now();
-        self.progress_at = now;
-        if self.phase == Phase::Idle {
-            self.phase = Phase::Receiving;
-            self.rate_in.activate(now);
-        }
+        self.heard(now, true);
         n
     }
 
@@ -2922,6 +3035,7 @@ impl Link {
             Some(
                 CloseReason::Idle
                     | CloseReason::ReadTimeout
+                    | CloseReason::ReplyTimeout
                     | CloseReason::WriteTimeout
                     | CloseReason::ExchangeDeadline
                     | CloseReason::ParkDeadline

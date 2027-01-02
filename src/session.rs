@@ -964,6 +964,70 @@ impl SessionContext<'_> {
         self.link.set_idle_timeout(timeout);
     }
 
+    /// Overrides this connection's read timeout (no progress while bytes are
+    /// expected) from now on; `None` restores the listener's limit. A proxy sets
+    /// its upstream's gaps this way without loosening its clients'. Values below
+    /// the timer tick are raised to one tick (`0.8.21`, D-261).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.link.set_read_timeout(timeout);
+    }
+
+    /// Overrides this connection's write timeout (no progress while the peer
+    /// should take bytes) from now on; `None` restores the listener's limit.
+    /// Values below the timer tick are raised to one tick (`0.8.21`, D-261).
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.link.set_write_timeout(timeout);
+    }
+
+    /// After writing a request: waits for the peer's reply to begin under `within`
+    /// alone (`0.8.21`, D-261). Until the first byte there is no idle timeout, no
+    /// read timeout and no inbound minimum rate, since nothing is expected yet; a
+    /// drain does not count the connection as idle. When `within` passes, the
+    /// session hears `on_timeout(TimeoutKind::Reply)`, and the connection closes
+    /// with `CloseReason::ReplyTimeout` unless the session keeps it.
+    ///
+    /// - The exchange deadline keeps running and is not cleared: whichever of it
+    ///   and `within` comes first ends the wait, and after the first byte it still
+    ///   bounds the reply beside the read timeout.
+    /// - The first byte ends the wait: the read timeout and the minimum rate (its
+    ///   grace included) run from that byte. Under TLS, the first plaintext byte.
+    /// - Calling it again starts a new wait of `within` from the call, in any phase:
+    ///   after an interim answer (a 100 or 103), wait again with the time left.
+    ///   Whoever calls it again after every byte gives up its limit, and only the
+    ///   exchange deadline still holds then, so set one.
+    /// - Output still queued keeps its write timeout and minimum rate until it is
+    ///   out; `within` counts from the call. Input is read once the output is out,
+    ///   so a reply that came meanwhile is delivered then.
+    /// - A FIN or a reset during the wait reaches the session at once, as while
+    ///   receiving.
+    /// - `set_phase`, or a timeout the session survives, ends the wait.
+    ///
+    /// Values below the timer tick are raised to one tick.
+    ///
+    /// ```no_run
+    /// use std::time::{Duration, Instant};
+    /// use net_io::{Input, Session, SessionContext, Step};
+    ///
+    /// struct Upstream;
+    /// impl Session for Upstream {
+    ///     fn on_open(&mut self, cx: &mut SessionContext<'_>) -> Step {
+    ///         let _ = cx.output().push(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n");
+    ///         cx.set_exchange_deadline(Some(Instant::now() + Duration::from_secs(120)));
+    ///         cx.await_reply(Duration::from_secs(60));
+    ///         cx.set_read_timeout(Some(Duration::from_secs(30)));
+    ///         Step::Write
+    ///     }
+    ///     fn on_data(&mut self, _cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
+    ///         let n = input.bytes().len();
+    ///         input.consume(n);
+    ///         Step::Read
+    ///     }
+    /// }
+    /// ```
+    pub fn await_reply(&mut self, within: Duration) {
+        self.link.await_reply(within);
+    }
+
     /// Whether drain started: finish the current exchange, then close.
     #[must_use]
     pub fn draining(&self) -> bool {

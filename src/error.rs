@@ -559,6 +559,9 @@ pub enum CloseReason {
     /// `TimedOut` when the dial's timeout passed (`DialSpec::timeout`). The raw
     /// OS error goes to the event sink (`Event::DialFailed`).
     DialFailed(OsErrorClass),
+    /// No reply began within the limit a session gave with
+    /// `SessionContext::await_reply` (`0.8.21`, D-261).
+    ReplyTimeout,
 }
 
 impl CloseReason {
@@ -594,6 +597,7 @@ impl CloseReason {
         CloseReason::Limit(LimitKind::Connections),
         CloseReason::Io(OsErrorClass::Other(0)),
         CloseReason::DialFailed(OsErrorClass::Other(0)),
+        CloseReason::ReplyTimeout,
     ];
 
     /// A stable snake_case name for logs.
@@ -636,6 +640,7 @@ impl CloseReason {
             CloseReason::Limit(_) => "limit",
             CloseReason::Io(_) => "io",
             CloseReason::DialFailed(_) => "dial_failed",
+            CloseReason::ReplyTimeout => "reply_timeout",
         }
     }
 
@@ -685,11 +690,12 @@ impl CloseReason {
             CloseReason::Limit(_) => 24,
             CloseReason::Io(_) => 25,
             CloseReason::DialFailed(_) => 26,
+            CloseReason::ReplyTimeout => 27,
         }
     }
 
     /// The number of distinct indexes [`CloseReason::index`] returns.
-    pub(crate) const COUNT: usize = 27;
+    pub(crate) const COUNT: usize = 28;
 
     /// The close reason for a timeout of this kind.
     pub(crate) fn for_timeout(kind: TimeoutKind) -> CloseReason {
@@ -701,6 +707,7 @@ impl CloseReason {
             TimeoutKind::Exchange => CloseReason::ExchangeDeadline,
             TimeoutKind::Park => CloseReason::ParkDeadline,
             TimeoutKind::Drain => CloseReason::DrainDeadline,
+            TimeoutKind::Reply => CloseReason::ReplyTimeout,
         }
     }
 }
@@ -883,6 +890,8 @@ pub enum TimeoutKind {
     Connect,
     /// A drain.
     Drain,
+    /// Waiting for a reply to begin (`SessionContext::await_reply`, `0.8.21`).
+    Reply,
 }
 
 impl TimeoutKind {
@@ -898,6 +907,7 @@ impl TimeoutKind {
             TimeoutKind::Park => "park",
             TimeoutKind::Connect => "connect",
             TimeoutKind::Drain => "drain",
+            TimeoutKind::Reply => "reply",
         }
     }
 }
@@ -1126,6 +1136,7 @@ mod tests {
             CloseReason::Limit(LimitKind::ReadBuffer),
             CloseReason::Io(OsErrorClass::Reset),
             CloseReason::DialFailed(OsErrorClass::Refused),
+            CloseReason::ReplyTimeout,
         ];
         let mut seen = [false; CloseReason::COUNT];
         for r in all {

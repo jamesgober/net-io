@@ -3914,7 +3914,8 @@ pub(crate) fn record_close(
         | CloseReason::WriteTimeout
         | CloseReason::ExchangeDeadline
         | CloseReason::ParkDeadline
-        | CloseReason::HandshakeTimeout => bump(&st.timeouts, 1),
+        | CloseReason::HandshakeTimeout
+        | CloseReason::ReplyTimeout => bump(&st.timeouts, 1),
         CloseReason::SessionPanicked => bump(&st.session_panics, 1),
         _ => {}
     }
