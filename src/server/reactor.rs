@@ -455,7 +455,7 @@ impl<F: SessionFactory, G: Gate> Reactor<'_, F, G> {
     /// receive posted now) gets one more turn instead (`reprieve`).
     fn take_ready(&mut self) {
         let now_tick = self.ticks.now(self.clock.now());
-        if !self.wheel.next_expiry().is_some_and(|t| t <= now_tick) {
+        if self.wheel.next_expiry().is_none_or(|t| t > now_tick) {
             return;
         }
         let Some(mut done) = self.done.take() else {

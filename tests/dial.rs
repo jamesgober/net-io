@@ -304,7 +304,9 @@ fn blackhole() -> SocketAddr {
 fn accept(l: &TcpListener) -> TcpStream {
     l.set_nonblocking(false).expect("blocking");
     let (s, _) = l.accept().expect("accept");
-    s.set_read_timeout(Some(WAIT)).expect("timeout");
+    // The server may already have closed it (a session that panicked): macOS then
+    // refuses the timeout, and the read that follows sees the close.
+    common::read_timeout(&s, WAIT);
     s
 }
 
