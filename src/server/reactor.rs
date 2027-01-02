@@ -3201,7 +3201,9 @@ mod tests {
         // slot's lease keeps the generation beside the slot, so a link dropped
         // without its close ends only its own connection's slot. 952 (D-256):
         // the session holder is 16 bytes even for this `()` stand-in (a dialed
-        // session's box), and `CloseReason` is 12 bytes, held twice.
-        assert!(size <= 952, "{size} bytes per idle connection");
+        // session's box), and `CloseReason` is 12 bytes, held twice. 944 (D-261):
+        // the idle timeout override moved into a box with the read and write
+        // overrides and the reply wait, made only when a session sets one.
+        assert!(size <= 944, "{size} bytes per idle connection");
     }
 }

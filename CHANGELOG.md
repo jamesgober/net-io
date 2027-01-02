@@ -11,6 +11,20 @@
 
 ## [Unreleased]
 
+## [0.8.21] - 2027-01-02
+
+A connection's own read and write timeouts, and a wait for a reply with a limit of its own.
+
+### Added
+
+- `SessionContext::set_read_timeout` and `set_write_timeout`: this connection's read and write timeouts from now on, as `set_idle_timeout` does for the idle timeout. A proxy gives its upstream longer gaps without loosening its clients' timeouts.
+- `SessionContext::await_reply(within)`: after writing a request, wait for the reply to begin under `within` alone, with no idle timeout, no read timeout and no inbound minimum rate until the first byte. The exchange deadline still runs; the first byte ends the wait; calling it again starts a new wait (after an interim answer); output still queued keeps its write timeout; a FIN or a reset reaches the session at once. A drain does not count a waiting connection as idle.
+- `TimeoutKind::Reply` and `CloseReason::ReplyTimeout`, for a reply that did not begin in time.
+
+### Changed
+
+- The reactor keeps 8 bytes less per connection (944 bytes on Windows): a connection's own timeouts are allocated only when its session sets one.
+
 ## [0.8.20] - 2027-01-01
 
 A stalled worker could close healthy connections; fixed.
@@ -1081,7 +1095,9 @@ The scaffold and the plan. No functional code yet.
   dependencies, testing, open decisions, and the decision log.
 - `dev/DIRECTIVES.md` and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.19...HEAD
+[Unreleased]: https://github.com/jamesgober/net-io/compare/v0.8.21...HEAD
+[0.8.21]: https://github.com/jamesgober/net-io/compare/v0.8.20...v0.8.21
+[0.8.20]: https://github.com/jamesgober/net-io/compare/v0.8.19...v0.8.20
 [0.8.19]: https://github.com/jamesgober/net-io/compare/v0.8.18...v0.8.19
 [0.8.18]: https://github.com/jamesgober/net-io/compare/v0.8.17...v0.8.18
 [0.8.17]: https://github.com/jamesgober/net-io/compare/v0.8.16...v0.8.17

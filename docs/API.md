@@ -533,6 +533,7 @@ pub enum CloseReason {
     SessionClosed, SessionError, SessionPanicked,
     Limit(LimitKind), Io(OsErrorClass),
     DialFailed(OsErrorClass),                                // 0.8.18
+    ReplyTimeout,                                            // 0.8.21
 }
 impl CloseReason {
     pub fn as_str(&self) -> &'static str;   // stable snake_case name for logs: "slow_peer_in", "egress_denied"
@@ -551,6 +552,7 @@ Close style per reason (decision D-032): **graceful** (flush within the write de
 | `Idle` | no exchange started within the idle deadline |
 | `HandshakeTimeout` | PROXY header and TLS handshake not done within the handshake deadline |
 | `ReadTimeout`, `WriteTimeout` | no progress within the read or write deadline |
+| `ReplyTimeout` | no reply began within the limit the session gave with `SessionContext::await_reply` (`0.8.21`, D-261) |
 | `ExchangeDeadline` | the session's total deadline for the current exchange passed |
 | `ParkDeadline` | a parked connection was not woken in time |
 | `SlowPeer { direction }` | the minimum transfer rate was not met in that direction |
@@ -587,7 +589,7 @@ pub enum LimitKind {
 }
 
 #[non_exhaustive] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TimeoutKind { Handshake, Idle, Read, Write, Exchange, Park, Connect, Drain }
+pub enum TimeoutKind { Handshake, Idle, Read, Write, Exchange, Park, Connect, Drain, Reply }   // Reply: 0.8.21
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KillReason(pub u16);                 // codes belong to the caller
@@ -1445,7 +1447,7 @@ pub trait Session: Send + 'static {
 | `on_data` | when bytes arrived; `input` holds everything not yet consumed | P0 | `0.3.0` |
 | `on_writable` | after a `Step::Write` flushed all pending output | P0 | `0.3.0` |
 | `on_wake` | when another thread posted a completion for this connection through its [`Completer`](#completer) (after `Step::Park`) | P0 | `0.3.0` (blocking), `0.5.0` (reactor) |
-| `on_timeout` | when a deadline passed that the session may handle (`Read`, `Write`, `Exchange`, `Park`, `Idle`). Returning `Close` or `Abort` closes with the timeout's own reason (`Idle`, `ReadTimeout`, `WriteTimeout`, `ExchangeDeadline`, `ParkDeadline`) and that reason's close style (graceful for `Idle`, abortive for the others); anything else re-arms with the same limits. The default returns `Close` | P0 | `0.3.0` |
+| `on_timeout` | when a deadline passed that the session may handle (`Read`, `Write`, `Exchange`, `Park`, `Idle`, and `Reply` since `0.8.21`). Returning `Close` or `Abort` closes with the timeout's own reason (`Idle`, `ReadTimeout`, `WriteTimeout`, `ExchangeDeadline`, `ParkDeadline`, `ReplyTimeout`) and that reason's close style (graceful for `Idle`, abortive for the others); anything else re-arms with the same limits. The default returns `Close` | P0 | `0.3.0` |
 | `on_drain` | once, when a drain reaches the connection between exchanges (idle, nothing unread). `Close` (the default) flushes what it queued and closes with `Drained`, as before; any other step keeps the connection through the drain, and the session closes it itself or the drain deadline does (a WebSocket's 1001 Close; serve-net request 7, D-183) | P1 | `0.8.0` |
 | `on_peer_closed` | the peer sent FIN; the session may keep writing (half-close) | P1 | `0.3.0` |
 | `on_peer_closed_while_parked` | once per connection, when the peer sent FIN during a `Step::Park`. Nothing was read: the next `Read` delivers what the peer sent before its FIN, then the end of stream and `on_peer_closed`. `ParkedFin::KeepParking` (the default) goes on with the park to its deadline, as before; `ParkedFin::Next(step)` runs that step. A reset during a park closes the connection with `PeerReset` and calls no hook. Seen during the park on Linux (both drivers) and on the macOS and FreeBSD reactor, also behind bytes sent during the park; on the Windows reactor and on the blocking driver off Linux, a FIN or reset that comes with or after such bytes is seen when the connection reads again (D-250) | P1 | `0.8.14` |
@@ -1541,6 +1543,9 @@ impl SessionContext<'_> {
     pub fn set_phase(&mut self, phase: Phase);
     pub fn set_exchange_deadline(&mut self, at: Option<Instant>);
     pub fn set_idle_timeout(&mut self, timeout: Option<Duration>);   // this connection, from its next idle wait; None: the limit again
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>);   // 0.8.21: this connection, from now; None: the limit again
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>);  // 0.8.21: this connection, from now; None: the limit again
+    pub fn await_reply(&mut self, within: Duration);                 // 0.8.21: wait for a reply to begin under `within` alone
     pub fn draining(&self) -> bool;                        // finish the current exchange, then close
     pub fn pressure(&self) -> f32;                         // 0.0 to 1.0; 1.0 under ControlState::Shed
     pub fn kill_handle(&self) -> KillHandle;
@@ -1553,7 +1558,18 @@ impl SessionContext<'_> {
 }
 ```
 
-Everything a session may touch, scoped to one call. `pressure` is the fraction of busy workers (blocking driver) or of `max_connections` in use (reactor); a protocol layer uses it to stop offering keep-alive above about 0.9. `grow_input` moves the unconsumed input into a larger buffer, up to the maximum read class (`LimitsBuilder::read_class`); above it the error is `Limit { which: ReadBuffer }`. `dial` (`0.8.18`, D-256) opens an outgoing connection on this worker (or the one `spec` names); see [`DialSpec`](#dialspec). `set_idle_timeout` overrides the idle timeout for this connection only (for example 2 s of keep-alive while the pool is over 75% busy), raised to at least one tick; `None` restores the listener's limit (D-081). Each method costs under 5 ns [est.]. P0 (`pressure`, `grow_input`, `set_idle_timeout` P1), Tier 3, `0.3.0`.
+Everything a session may touch, scoped to one call. `pressure` is the fraction of busy workers (blocking driver) or of `max_connections` in use (reactor); a protocol layer uses it to stop offering keep-alive above about 0.9. `grow_input` moves the unconsumed input into a larger buffer, up to the maximum read class (`LimitsBuilder::read_class`); above it the error is `Limit { which: ReadBuffer }`. `dial` (`0.8.18`, D-256) opens an outgoing connection on this worker (or the one `spec` names); see [`DialSpec`](#dialspec). `set_idle_timeout` overrides the idle timeout for this connection only (for example 2 s of keep-alive while the pool is over 75% busy), raised to at least one tick; `None` restores the listener's limit (D-081). `set_read_timeout` and `set_write_timeout` (`0.8.21`, D-261) do the same for the read and write timeouts, from now on: a proxy gives its upstream longer gaps than its clients get. Each method costs under 5 ns [est.]. P0 (`pressure`, `grow_input`, `set_idle_timeout` P1), Tier 3, `0.3.0`.
+
+#### Waiting for a reply (`0.8.21`, D-261)
+
+A session that wrote a request (a proxy's upstream, a client of a slow service) calls `await_reply(within)`: until the reply's first byte the connection runs under `within` alone, with no idle timeout, no read timeout and no inbound minimum rate, since nothing is expected from the peer yet. When `within` passes, `on_timeout(TimeoutKind::Reply)` runs, and the connection closes with `CloseReason::ReplyTimeout` (abortive, counted in `Stats::timeouts`) unless the session keeps it. The rules:
+
+1. **The exchange deadline runs through the wait.** It is not cleared; whichever of it and `within` comes first ends the wait (`TimeoutKind::Exchange` if it is the exchange deadline), and after the first byte it still bounds the reply beside the read timeout.
+2. **The first byte ends the wait; calling again starts a new one.** From that byte the read timeout and the minimum rate (its grace included) run as for any input; under TLS the first plaintext byte counts, not a record without plaintext. `await_reply` may be called again in any phase, from `on_data` or `on_timeout`, and the new wait runs `within` from the call: after an interim answer (a 100 or 103), wait again with the time left. Whoever calls `await_reply` again after every byte gives up its limit, and only the exchange deadline still holds then, so set one.
+3. **Output still queued keeps its write timeout.** The write timeout and the outbound minimum rate bound the request until it is out; `within` counts from the call, not from the last byte sent. Input is read once the output is out, so a reply that arrived meanwhile is delivered then and ends the wait.
+4. **A FIN or a reset reaches the session at once**, as while receiving: `on_peer_closed`, or the close with `PeerReset`.
+
+`set_phase`, and a timeout the session survives, also end the wait. A session that sends more after the reply has begun (a body still being uploaded) sets the phase itself: while net-io chooses it, output followed by all input consumed counts as a finished exchange, and the connection goes back to `Idle`. A drain does not count a waiting connection as idle: it waits for the reply, the exchange, or the drain deadline. The limit is raised to at least one tick. Cost: nothing on a connection that never calls it, and 8 bytes fewer per connection than `0.8.20`: the idle, read and write overrides and the reply deadline sit in one 64-byte allocation made the first time a session sets any of them, kept for the connection's life. Then one comparison when input arrives, and no new timer: the wait uses the connection's one timer entry. Security: a peer that never answers holds the connection for at most `within` (or the exchange deadline); every other limit stays in force for the request going out and for the reply once it begins, so a trickling reply still fails the read timeout and the minimum rate.
 
 ### `Input`
 
