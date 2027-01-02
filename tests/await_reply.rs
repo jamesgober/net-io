@@ -38,8 +38,9 @@ struct Plan {
 #[derive(Default)]
 struct Log {
     opened: Option<Instant>,
-    /// When the first reply byte arrived.
+    /// When the first reply byte arrived, and when each read after it did.
     first: Option<Instant>,
+    arrivals: Vec<Instant>,
     got: Vec<u8>,
     answered: bool,
     timeouts: Vec<TimeoutKind>,
@@ -97,7 +98,9 @@ impl Session for Asker {
 
     fn on_data(&mut self, cx: &mut SessionContext<'_>, input: &mut Input) -> Step {
         let mut log = self.log.lock().unwrap();
-        log.first.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        log.first.get_or_insert(now);
+        log.arrivals.push(now);
         log.got.extend_from_slice(input.bytes());
         let n = input.bytes().len();
         input.consume(n);
@@ -283,24 +286,39 @@ fn test_after_the_first_byte_the_exchange_deadline_cuts_a_trickle_the_read_timeo
     for &driver in DRIVERS {
         let log = Shared::default();
         let l = limits()
-            .read_timeout(Duration::from_millis(200))
+            .read_timeout(Duration::from_millis(500))
             .build()
             .unwrap();
         let plan = Plan {
             within: Duration::from_secs(10),
-            exchange: Some(Duration::from_millis(700)),
+            exchange: Some(Duration::from_millis(1_200)),
             ..Plan::default()
         };
         let server = server(driver, l, plan, &log);
         let mut s = asked(&server);
-        // One byte every 0.75 x the read timeout: never a read timeout.
-        let until = Instant::now() + Duration::from_secs(4);
+        // One byte every 0.2 x the read timeout: never a read timeout, with room
+        // for a loaded host's late sleeps.
+        let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until && s.write_all(b"x").is_ok() {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(100));
         }
         let (reason, after) = closed(&log);
-        assert_eq!(reason, CloseReason::ExchangeDeadline, "{driver:?}");
-        assert!(after < Duration::from_secs(3), "{driver:?}: {after:?}");
+        // The longest silence the server saw between reads: a read timeout after a
+        // gap under the limit would be net-io's fault, over it the host's.
+        let gap = {
+            let l = log.lock().unwrap();
+            l.arrivals
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]))
+                .max()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            reason,
+            CloseReason::ExchangeDeadline,
+            "{driver:?}: longest gap between reads {gap:?}"
+        );
+        assert!(after < Duration::from_secs(4), "{driver:?}: {after:?}");
     }
 }
 
@@ -452,14 +470,14 @@ fn test_the_reply_limit_counts_from_the_call_not_from_the_last_byte_sent() {
     for &driver in DRIVERS {
         let log = Shared::default();
         let plan = Plan {
-            within: Duration::from_millis(300),
+            within: Duration::from_millis(1_500),
             big: true,
             ..Plan::default()
         };
         let server = server(driver, limits().build().unwrap(), plan, &log);
         let mut s = asked(&server);
         // The output takes longer than `within` to go out: the client reads it late.
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(2_500));
         let mut buf = vec![0u8; 1 << 20];
         let mut left = BIG;
         while left > 0 {
@@ -472,9 +490,9 @@ fn test_the_reply_limit_counts_from_the_call_not_from_the_last_byte_sent() {
         let (reason, _) = closed(&log);
         let at = log.lock().unwrap().closed.map(|(_, at)| at).unwrap();
         assert_eq!(reason, CloseReason::ReplyTimeout, "{driver:?}");
-        // Already past `within` when the output was out: it ends then, not 300 ms later.
+        // Already past `within` when the output was out: it ends then, not 1.5 s later.
         let late = at.saturating_duration_since(read);
-        assert!(late < Duration::from_millis(250), "{driver:?}: {late:?}");
+        assert!(late < Duration::from_millis(750), "{driver:?}: {late:?}");
     }
 }
 
@@ -675,10 +693,9 @@ fn test_a_reply_that_began_runs_under_the_read_timeout_not_the_idle_timeout() {
             .unwrap();
         let plan = Plan {
             within: Duration::from_secs(10),
-            read_timeout: Some(Duration::from_millis(500)),
+            read_timeout: Some(Duration::from_millis(800)),
             ..Plan::default()
         };
-        // Dialed: the listener's one client never connects; the dial is the case.
         let server = server(driver, l, plan, &log);
         let mut far = far_end(&server, dialed, plan, &log);
         std::thread::sleep(Duration::from_millis(100));
@@ -691,8 +708,8 @@ fn test_a_reply_that_began_runs_under_the_read_timeout_not_the_idle_timeout() {
         let case = (driver, dialed);
         assert_eq!(reason, CloseReason::ReadTimeout, "{case:?}");
         assert_eq!(l.got, b"par", "{case:?}");
-        // The connection's own read timeout (500 ms), not the idle timeout (100 ms).
-        assert!(after >= Duration::from_millis(400), "{case:?}: {after:?}");
+        // The connection's own read timeout (800 ms), not the idle timeout (100 ms).
+        assert!(after >= Duration::from_millis(500), "{case:?}: {after:?}");
         assert!(after < Duration::from_secs(5), "{case:?}: {after:?}");
     }
 }
