@@ -182,6 +182,11 @@ impl Stream {
         }
     }
 
+    /// How many bytes wait to be read, without reading them.
+    pub(crate) fn bytes_waiting(&self) -> io::Result<usize> {
+        bytes_waiting(self)
+    }
+
     /// Bytes waiting, without consuming them (TCP only).
     pub(crate) fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {

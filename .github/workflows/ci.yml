@@ -137,6 +137,13 @@ jobs:
           cargo test --release --all-features --test idle -- --nocapture
         env:
           NET_IO_IDLE_CONNECTIONS: "10000"
+      - name: A stall with 1,000 connections waiting
+        shell: bash
+        run: |
+          ulimit -n 30000 || true
+          cargo test --release --all-features --test stalled -- --nocapture --test-threads=1
+        env:
+          NET_IO_STALL_CONNECTIONS: "1000"
 
   freebsd:
     name: FreeBSD

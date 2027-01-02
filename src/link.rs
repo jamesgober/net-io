@@ -219,6 +219,15 @@ pub(crate) struct Link {
     exchange_deadline: Option<Instant>,
     rate_in: Rate,
     rate_out: Rate,
+    /// A rate check that failed was let off once for bytes already waiting that did
+    /// not bring the rate back; the next failing check fails whatever is waiting
+    /// (D-260). Cleared by a check that passes.
+    rescued_in: bool,
+    rescued_out: bool,
+    /// The write deadline's rescue was used; set back only by bytes that went
+    /// out, so a socket that reports room and then would block cannot spin the
+    /// wait past its deadline (D-260).
+    rescued_write: bool,
     wake: WakeSource,
     recv_timeout_set: Option<Duration>,
     pub(crate) gate: Option<Box<dyn ErasedGate>>,
@@ -413,6 +422,9 @@ impl Link {
             exchange_deadline: None,
             rate_in,
             rate_out,
+            rescued_in: false,
+            rescued_out: false,
+            rescued_write: false,
             wake,
             recv_timeout_set: None,
             gate: None,
@@ -1308,13 +1320,31 @@ impl Link {
             }
             let now = self.now();
             let (op_deadline, op_kind) = self.read_deadline();
+            let exchange_over = self.exchange_deadline.is_some_and(|d| now >= d);
             if now >= op_deadline {
+                // Input that arrived while this thread was away is progress the
+                // deadline did not see (D-260). The handshake and exchange deadlines
+                // stay absolute.
+                if op_kind != TimeoutKind::Handshake && !exchange_over {
+                    if let Some(r) = self.rescue_read(buf, &mut recv) {
+                        return r;
+                    }
+                }
                 return Err(self.timed_out(op_kind));
             }
-            if self.exchange_deadline.is_some_and(|d| now >= d) {
+            if exchange_over {
                 return Err(self.timed_out(TimeoutKind::Exchange));
             }
             if self.rate_in.too_slow(&self.limits.min_rate, now) {
+                // Bytes already waiting are taken before the verdict: a reader that
+                // ran late must not fail a peer for it. They clear the peer only as
+                // the end of stream, or if with them the rate is met over the whole
+                // time; otherwise they are handed over once and the next failing
+                // check fails whatever waits, so a trickler cannot live on a slow
+                // reader (D-260).
+                if let Some(r) = self.rescue_slow_read(buf, &mut recv, now) {
+                    return r;
+                }
                 return Err(self.fail(
                     CloseReason::SlowPeer {
                         direction: Direction::In,
@@ -1324,6 +1354,7 @@ impl Link {
                     },
                 ));
             }
+            self.rescued_in = false;
             let mut until = op_deadline;
             if let Some(d) = self.exchange_deadline {
                 until = until.min(d);
@@ -1357,6 +1388,58 @@ impl Link {
                 return Ok(Got::Woken);
             }
         }
+    }
+
+    /// One receive of what is already waiting, without blocking and without taking
+    /// a wake: `None` when nothing waits (D-260).
+    fn rescue_read<R>(&mut self, buf: &mut [u8], recv: &mut R) -> Option<Result<Got, NetError>>
+    where
+        R: FnMut(&sys::Stream, &mut [u8]) -> io::Result<usize>,
+    {
+        match self.stream.wait(Interest::Read, None, Some(Duration::ZERO)) {
+            Ok(Ready::Socket) => {}
+            _ => return None,
+        }
+        // Readable: the receive returns at once, with bytes, the end of stream, or
+        // an error (Linux sockets block, but not when readable).
+        let got = recv(&self.stream, buf);
+        self.took(got, buf.len())
+    }
+
+    /// A rate check failed: what already waits decides (D-260). Bytes waiting that
+    /// meet the rate with them, counted over the whole time, clear the peer; so does
+    /// the end of stream with nothing before it. Otherwise what waits is handed over
+    /// once, and the next failing check fails unless the end of stream is next.
+    /// `None`: fail now.
+    fn rescue_slow_read<R>(
+        &mut self,
+        buf: &mut [u8],
+        recv: &mut R,
+        now: Instant,
+    ) -> Option<Result<Got, NetError>>
+    where
+        R: FnMut(&sys::Stream, &mut [u8]) -> io::Result<usize>,
+    {
+        let waiting = self.stream.bytes_waiting().unwrap_or(0) as u64;
+        if waiting > 0
+            && !self
+                .rate_in
+                .too_slow_with(&self.limits.min_rate, now, waiting)
+        {
+            return self.rescue_read(buf, recv);
+        }
+        if matches!(sys::peek_one(&self.stream), Ok(0)) {
+            // The end of stream: a peer that has finished is not slow.
+            return self.rescue_read(buf, recv);
+        }
+        if self.rescued_in {
+            return None;
+        }
+        let r = self.rescue_read(buf, recv)?;
+        if matches!(r, Ok(Got::Data(_))) {
+            self.rescued_in = true;
+        }
+        Some(r)
     }
 
     /// One wait where the OS needs it (Windows and macOS: every receive; D-052,
@@ -1439,6 +1522,11 @@ impl Link {
                 got = recv(&self.stream, buf);
             }
         }
+        self.took(got, buf.len())
+    }
+
+    /// What one receive brought, booked: `None` when it would block.
+    fn took(&mut self, got: io::Result<usize>, len: usize) -> Option<Result<Got, NetError>> {
         match got {
             Ok(0) => {
                 // A kill or a drain shuts the read side, which also reads as 0.
@@ -1456,7 +1544,7 @@ impl Link {
                 let now = self.now();
                 self.bytes_in += n as u64;
                 self.progress_at = now;
-                self.likely_more = n == buf.len();
+                self.likely_more = n == len;
                 if self.phase == Phase::Idle {
                     self.phase = Phase::Receiving;
                     self.rate_in.activate(now);
@@ -1563,6 +1651,20 @@ impl Link {
             let now = self.now();
             let deadline = self.progress_at + self.limits.write_timeout;
             if now >= deadline {
+                // Room the peer made while this thread was away is progress the
+                // deadline did not see (D-260). The handshake and exchange deadlines
+                // stay absolute.
+                let absolute_over = self.exchange_deadline.is_some_and(|d| now >= d)
+                    || self.handshake_deadline.is_some_and(|d| now >= d);
+                // Once per deadline: a socket that reports room and then would
+                // block (a system's odd case; no test seam fakes a stream that
+                // does this) would otherwise return here at full speed, with no
+                // deadline left to end it. Bytes that go out (`sent`) move the
+                // deadline and set the rescue back.
+                if !absolute_over && !self.rescued_write && self.writable_now() {
+                    self.rescued_write = true;
+                    return Ok(());
+                }
                 return Err(self.timed_out(TimeoutKind::Write));
             }
             if self.exchange_deadline.is_some_and(|d| now >= d) {
@@ -1574,6 +1676,13 @@ impl Link {
                 return Err(self.timed_out(TimeoutKind::Handshake));
             }
             if self.rate_out.too_slow(&self.limits.min_rate, now) {
+                // As for input: room already there is used once before the verdict;
+                // if the rate is still short after it, the next failing check fails
+                // (D-260).
+                if !self.rescued_out && self.writable_now() {
+                    self.rescued_out = true;
+                    return Ok(());
+                }
                 return Err(self.fail(
                     CloseReason::SlowPeer {
                         direction: Direction::Out,
@@ -1583,6 +1692,7 @@ impl Link {
                     },
                 ));
             }
+            self.rescued_out = false;
             let mut until = deadline;
             if let Some(d) = self.exchange_deadline {
                 until = until.min(d);
@@ -1607,6 +1717,15 @@ impl Link {
         }
     }
 
+    /// Whether the socket takes bytes now, without blocking or taking a wake.
+    fn writable_now(&self) -> bool {
+        matches!(
+            self.stream
+                .wait(Interest::Write, None, Some(Duration::ZERO)),
+            Ok(Ready::Socket)
+        )
+    }
+
     fn sent(&mut self, n: usize) {
         let now = self.now();
         self.bytes_out += n as u64;
@@ -1622,6 +1741,7 @@ impl Link {
         self.rate_out.record(now, n);
         if n > 0 {
             self.response_started = true;
+            self.rescued_write = false;
         }
     }
 
@@ -2346,6 +2466,35 @@ impl Link {
             return Err(self.timed_out(TimeoutKind::Exchange));
         }
         self.check_rate_in(now)
+    }
+
+    /// Whether a wait for input would fail now on its own deadline or rate only: no
+    /// kill or failure recorded, the exchange and handshake deadlines not passed
+    /// (those stay absolute). Records nothing, so a connection given one more turn
+    /// to show its input is not already marked closed (D-260).
+    #[cfg(feature = "reactor")]
+    pub(crate) fn read_lapsing(&mut self, now: Instant) -> bool {
+        if self.terminal.is_some()
+            || self.killed().is_some()
+            || self.exchange_deadline.is_some_and(|d| now >= d)
+            || self.handshake_deadline.is_some_and(|d| now >= d)
+        {
+            return false;
+        }
+        now >= self.read_deadline().0 || self.rate_in.too_slow(&self.limits.min_rate, now)
+    }
+
+    /// `read_lapsing` for a wait for room to send.
+    #[cfg(feature = "reactor")]
+    pub(crate) fn write_lapsing(&mut self, now: Instant) -> bool {
+        if self.terminal.is_some()
+            || self.killed().is_some()
+            || self.exchange_deadline.is_some_and(|d| now >= d)
+        {
+            return false;
+        }
+        now >= self.progress_at + self.limits.write_timeout
+            || self.rate_out.too_slow(&self.limits.min_rate, now)
     }
 
     /// A turn of a `Step::Yield` chain: the checks a wait would make, then the turn

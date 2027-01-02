@@ -276,6 +276,7 @@ unsafe extern "system" {
     fn getsockopt(s: Socket, level: i32, name: i32, value: *mut u8, len: *mut i32) -> i32;
     fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32;
     fn WSAGetLastError() -> i32;
+    fn ioctlsocket(s: Socket, cmd: i32, argp: *mut u32) -> i32;
     #[cfg(feature = "local")]
     fn WSADuplicateSocketW(s: Socket, pid: u32, info: *mut WsaProtocolInfo) -> i32;
     #[cfg(feature = "udp")]
@@ -931,6 +932,23 @@ pub(crate) fn peek_one(stream: &super::Stream) -> io::Result<usize> {
         Some(s) => retry_interrupted(|| s.peek(&mut [0u8; 1])),
         None => Err(io::Error::from(io::ErrorKind::Unsupported)),
     }
+}
+
+/// How many bytes wait to be read, without reading them (`FIONREAD`). A pipe:
+/// `Unsupported`.
+pub(crate) fn bytes_waiting(stream: &super::Stream) -> io::Result<usize> {
+    const FIONREAD: i32 = 0x4004_667F;
+    let Some(s) = stream.tcp() else {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    };
+    let mut n: u32 = 0;
+    // SAFETY: the socket is open for the call (`stream` is borrowed); FIONREAD
+    // writes one `u32` through the pointer, which points at `n`.
+    let r = unsafe { ioctlsocket(s.as_raw_socket() as Socket, FIONREAD, &raw mut n) };
+    if r != 0 {
+        return Err(last_error());
+    }
+    Ok(n as usize)
 }
 
 /// Not used on Windows: waits carry the timeout instead.

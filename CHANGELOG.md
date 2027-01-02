@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+## [0.8.20] - 2027-01-01
+
+A stalled worker could close healthy connections; fixed.
+
+### Fixed
+
+- A stalled worker could close healthy connections: a reactor worker held up past a connection's timeout (by a session that blocked it, or by a busy host) closed the connections whose request, FIN, or room to send arrived meanwhile, as if they had been idle. It now takes what is already waiting before it judges a deadline. A blocking reader that ran late did the same to bytes and an end of stream already waiting for it. The exchange and handshake deadlines stay absolute: a stall longer than those still ends the connection.
+
 ## [0.8.19] - 2027-01-01
 
 ### Fixed
