@@ -647,7 +647,13 @@ fn test_a_panic_in_the_dialed_on_open_closes_it_and_leaves_no_count() {
         in_open: true,
     };
     server.handle().dial(DialSpec::tcp(a), bomb).expect("dial");
-    let _far = accept(&l);
+    // The panic may reset the connection while it still waits in the accept queue:
+    // the BSDs then report it as aborted, which is the same outcome.
+    l.set_nonblocking(false).expect("blocking");
+    match l.accept() {
+        Ok(_) => {}
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionAborted, "{e:?}"),
+    }
     let lines = log.closed(1);
     assert_eq!(
         lines,
