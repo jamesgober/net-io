@@ -106,12 +106,22 @@ fn unix_listener_refuses_other_users_with_credentials_cause() {
         .build()
         .expect("build");
     server.open_door().expect("open");
-    let mut c = UnixConnection::connect(&path).expect("connect");
-    let mut b = [0u8; 8];
-    assert!(matches!(
-        c.recv(&mut b),
-        Ok(0) | Err(NetError::ConnectionReset)
-    ));
+    // The refusal may close the socket before `connect` finishes setting it up:
+    // macOS then refuses the socket option (`EINVAL`), and the connect fails.
+    match UnixConnection::connect(&path) {
+        Ok(mut c) => {
+            let mut b = [0u8; 8];
+            assert!(matches!(
+                c.recv(&mut b),
+                Ok(0) | Err(NetError::ConnectionReset)
+            ));
+        }
+        Err(e) => assert!(
+            matches!(e, NetError::ConnectionReset | NetError::Closed)
+                || (cfg!(target_os = "macos") && e.os_error_code() == Some(22)),
+            "connect: {e:?}"
+        ),
+    }
     assert!(eventually(WAIT, || server.stats().refused == 1));
     let stats = server.stats();
     let by_credentials = stats
